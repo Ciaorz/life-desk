@@ -185,28 +185,29 @@ async function main() {
     '★ 卡片高度和以前一样（封面仍 3/4.2，实测 '
       + await ev(`(function(){var r=document.querySelector('.poster .cover').getBoundingClientRect(); return (r.height/r.width).toFixed(3);})()`) + '）');
   ok(await ev(`(function(){
-    /* 露图区域 = 封面高 − 留白(1/6)，其宽高比应正好 6/7（与表单预览 / 详情大图同一口径） */
+    /* v181：取景层**铺满整框**（3/4.2）；「露图区」= 封面高 − 留白条(.pkstrip 1/6)，
+       其宽高比应正好 6/7（与编辑预览 / 详情同一口径）。 */
     var c=document.querySelector('.poster .cover'), r=c.getBoundingClientRect();
-    var cs=getComputedStyle(c,'::before');
-    var lh=parseFloat(cs.height)||0, lw=parseFloat(cs.width)||0;
-    return lh>0 && Math.abs(lh/r.height - 5/6) < 0.01 && Math.abs(lh/lw - 7/6) < 0.01; })()`),
-    '★ 封面图只占上面 5/6、下面 1/6 是预留留白（露图区域 6/7）');
+    var s=document.querySelector('.poster .pkstrip');
+    var sh = s ? s.getBoundingClientRect().height : r.height/6;
+    var visH = r.height - sh;
+    return sh>0 && Math.abs(sh/r.height - 1/6) < 0.01 && Math.abs(visH/r.width - 7/6) < 0.02; })()`),
+    '★ 露图区 = 上面 5/6、下面 1/6 预留留白（露图区 6/7）');
   ok(await ev(`(function(){
-    /* 留白里不许有东西压到图上 —— 用户报「看不清那行字」的根因。
-       ⚠️ 图的下沿 = 取景层自己的 top+height（卡片上取景层是缩进过的，不能拿封面盒算）。 */
+    /* 留白里不许有东西压到**露出的图**上 —— 用户报「看不清那行字」的根因。
+       v181：图铺满整框、白条（不透明）盖住底部 1/6 ⇒ 露出的图下沿 = 封面顶 + 封面高 × 5/6。 */
     var bad=0;
     Array.prototype.forEach.call(document.querySelectorAll('.poster'), function(p){
       var c=p.querySelector('.cover'); if(!c) return;
       var r=c.getBoundingClientRect();
-      var cs=getComputedStyle(c,'::before');
-      var imgBottom = r.top + (parseFloat(cs.top)||0) + (parseFloat(cs.height)||0);
+      var imgBottom = r.top + r.height * 5/6;
       Array.prototype.forEach.call(p.querySelectorAll('.pkstrip > *'), function(el){
         var b=el.getBoundingClientRect();
         if (b.height && b.top < imgBottom - 1) bad++;
       });
     });
     return bad===0; })()`),
-    '★ 留白里的徽标一个都没压到图上（图正好停在留白上沿）');
+    '★ 留白里的徽标一个都没压到露出的图上（徽标都在留白条里）');
   ok(await ev(`(function(){
     /* 「固定高度」= 每张卡一模一样（用户说自己手动调高度不一致，不好看） */
     var hs={}, n=0;
@@ -375,7 +376,8 @@ async function main() {
     '百分比读数跟着变');
   await clickAt('[data-att-reset]');
   await sleep(200);
-  ok(Number(await ev(`document.querySelector('[data-att-zoomslider]').value`)) === 1, '点「重置」→ 回到 100%');
+  const zr = Number(await ev(`document.querySelector('[data-att-zoomslider]').value`));
+  ok(Math.abs(zr - 0.6) < 1e-9, '点「重置」→ 回到新默认 60%（v178 附件重置也走 vpDefault；得 ' + zr + '）');
   /* 再放大两档：好验证「视口」确实写进了数据（默认值不写字段） */
   await clickAt('[data-att-zoom="0.15"]');
   await clickAt('[data-att-zoom="0.15"]');

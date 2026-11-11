@@ -4595,3 +4595,63 @@ input.search{margin-bottom:12px}
   .dbody.attopen .datt-kind{position:absolute;left:8px;top:8px;z-index:1;margin:0}
   .dbody.attopen .datt-kind i{background:rgba(41,37,31,.78);color:#fff}
 }
+
+/* ============================================================
+   v188：多图拼贴封面（只作用于「封面」字段）
+   ------------------------------------------------------------
+   row['封面'] 数组里任意 item 带 layout:{x,y,w}（百分比）→ 拼贴模式：
+   每张图按坐标绝对定位铺在框里（高按图片自身比例自动跟随），
+   数组顺序 = 上下层（越靠后越在上）。取景层 ::before 在拼贴态休眠
+   （宿主 style 里没有 --cvi，天然不画）。老数据零影响。
+   ============================================================ */
+.cv-cl,.cl-layer{position:absolute;inset:0;z-index:0;overflow:hidden;pointer-events:none}
+.cv .cv-cl-img{position:absolute;height:auto;max-width:none;pointer-events:none;
+  user-select:none;-webkit-user-select:none}
+/* 表单里的拼贴层：编辑态可拖拽 / 可缩放 */
+.imgwrap .cl-layer .cl-it{position:absolute;cursor:move;touch-action:none}
+.imgwrap .cl-layer .cl-it img{width:100%;height:auto;display:block;pointer-events:none;
+  user-select:none;-webkit-user-select:none;-webkit-user-drag:none}
+.imgwrap .cl-layer .cl-it.on{outline:2px solid #4d3045;outline-offset:1px}
+.imgwrap .cl-layer .cl-rs{position:absolute;right:-8px;bottom:-8px;width:16px;height:16px;
+  border-radius:50%;background:#4d3045;border:2px solid #fff;cursor:nwse-resize;touch-action:none}
+.imgwrap.cl-edit .cl-layer{pointer-events:auto}
+/* 拼贴态：单图取景的那套 UI（缩放栏 / ✕ / 链接行）全部收起，由拼贴工具条接管 */
+.imgwrap.cl-on .imgvp-bar,
+.imgwrap.cl-on .imgdel,
+.imgwrap.cl-on .imgvp-hint,
+.imgwrap.cl-on .imgrow,
+.imgwrap.cl-on .imgdl,
+.imgwrap.cl-on .imgnote{display:none}
+.cl-bar{display:flex;flex-direction:column;gap:6px;margin-top:6px}
+.cl-bar[hidden]{display:none}
+.cl-bar .cl-tools,.cl-bar .cl-modes{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.cl-bar .cl-tip{font-size:10px;color:#888}
+.imgwrap:not(.cl-edit) .cl-tools{display:none}
+
+/* ============================================================
+   v189：拼贴封面扩到 系列 / IP 卡（.ph 容器）
+   ------------------------------------------------------------
+   .ph 原来只是个背景图方块，拼贴层（.cv-cl 绝对定位铺图）
+   需要它当定位基准 + 裁掉露出框外的部分。
+   ============================================================ */
+.ipcard .ph,.iphero .ph{position:relative;overflow:hidden}
+
+/* ============================================================
+   v191：居中模式编辑辅助线（十字 + 中心点）
+   ------------------------------------------------------------
+   只在「居中模式（无白条）」的预览框里显示，纯视觉辅助：
+   pointer-events:none，不参与拖动/粘贴；拼贴态一律不显示。
+   配色思路：深色半透明线 + 白色微光描边 —— 浅底看得见深线、
+   深底看得见白边，不用为不同图片换方案。
+   ============================================================ */
+.imgwrap .imgprev .cv-cross{display:none;position:absolute;inset:0;pointer-events:none;z-index:3}
+.imgwrap .imgprev.cv-center .cv-cross{display:block}
+.imgwrap.cl-on .imgprev .cv-cross{display:none}
+.imgwrap .imgprev .cv-cross::before,
+.imgwrap .imgprev .cv-cross::after{content:"";position:absolute;
+  background:rgba(70,55,45,.55);filter:drop-shadow(0 0 1px rgba(255,255,255,.9))}
+.imgwrap .imgprev .cv-cross::before{left:50%;top:0;bottom:0;width:1px;margin-left:-.5px}
+.imgwrap .imgprev .cv-cross::after{top:50%;left:0;right:0;height:1px;margin-top:-.5px}
+.imgwrap .imgprev .cv-cross b{position:absolute;left:50%;top:50%;width:9px;height:9px;
+  margin:-4.5px 0 0 -4.5px;border-radius:50%;box-sizing:border-box;
+  background:rgba(255,255,255,.92);border:1.5px solid rgba(70,55,45,.7)}

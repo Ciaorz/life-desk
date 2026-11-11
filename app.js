@@ -1664,6 +1664,7 @@ async function downloadCoverToLib(fk, done){
   }
   if (!res){ toast('这张图下不下来（多半是对方防盗链），请点「上传」选本地图片'); return; }
   editing.vals[fk] = res.rel;
+  if (editing.vals[fk+'_items']) delete editing.vals[fk+'_items'];   /* v188：换图 = 退出拼贴 */
   var inp = document.querySelector('[data-f="' + fk + '"]');
   if (inp) inp.value = res.rel;
   var prev = document.querySelector('[data-img-prev="' + fk + '"]');
@@ -4748,6 +4749,67 @@ function coverFit(row){
   return (imgs && imgs[0] && imgs[0].viewport && imgs[0].viewport.fit === 'center') ? 'center' : 'cover';
 }
 
+/* ============================================================
+   v188：多图拼贴封面（只作用于「封面」字段）
+   ------------------------------------------------------------
+   row['封面'] 数组里任意 item 带 layout:{x,y,w}（百分比，相对封面框：
+   x/y = 左上角位置、w = 宽度，高按图片自身比例自动跟随）→ 拼贴模式：
+   卡片 / 详情把每张图按坐标铺在框里（数组顺序 = 上下层，越靠后越在上）。
+   没带 layout 的老数据完全走原来的单图取景逻辑，零影响。
+   ============================================================ */
+/* v189：拼贴封面支持到「系列 / IP」—— 记录上的图片字段按模块不同：
+   collection→封面、series→系列封面、ip→IP图像（都是 t:'img'，排版器逻辑通用）。
+   渲染与编辑统一从这张表查字段名；collection 的入口已撤（用户不要 item 拼贴），渲染兼容保留。 */
+var CL_FIELDS = { series:'系列封面', ip:'IP图像' };
+function coverItemsOf(row, fk){
+  var v = row && row[fk || '封面'];
+  if (!Array.isArray(v)) return null;
+  return v.filter(function(it){ return it && it.imageUrl; });
+}
+function coverCollageItems(rowOrArr, fk){
+  /* v188fix：fieldVal 里传进来的已经是「封面」数组本身（不是 row）——
+     原来一律走 coverItemsOf(row) 再读 row['封面']，数组进来说 undefined，永远判不成拼贴，
+     表现就是「保存成功的拼贴记录重开表单却回到单图态」。两种入参都收。 */
+  var its = Array.isArray(rowOrArr)
+    ? rowOrArr.filter(function(it){ return it && it.imageUrl; })
+    : coverItemsOf(rowOrArr, fk);
+  if (!its || !its.length) return null;
+  for (var i=0;i<its.length;i++){
+    var l = its[i] && its[i].layout;
+    if (l && isFinite(num(l.w)) && num(l.w) > 0) return its;
+  }
+  return null;
+}
+/* 排版坐标夹取：允许图部分露出框外（overflow 裁掉），但不许甩得太离谱 */
+function layoutClamp(l){
+  function nn(v, lo, hi, d){
+    v = num(v); if (!isFinite(v)) v = d;
+    v = Math.max(lo, Math.min(hi, v));
+    return Math.round(v * 10) / 10;
+  }
+  return { x: nn(l && l.x, -100, 150, 0), y: nn(l && l.y, -100, 150, 0), w: nn(l && l.w, 5, 300, 100) };
+}
+/* 把一组带 layout 的条目画成拼贴层（卡片 / 详情 / 表单静态预览共用） */
+function coverCollageItemsHTML(its){
+  if (!Array.isArray(its)) return '';
+  var out = '';
+  for (var i=0;i<its.length;i++){
+    var it = its[i]; if (!it || !it.imageUrl) continue;
+    var u = resolveImgUrl(it.imageUrl); if (!u) continue;
+    if (USE_THUMBS) u = thumbOf(u);
+    var l = layoutClamp(it.layout);
+    out += '<img class="cv-cl-img" src="'+String(u).replace(/"/g,'&quot;')+'" alt="" draggable="false"'+
+      ' style="left:'+l.x+'%;top:'+l.y+'%;width:'+l.w+'%;z-index:'+(i+1)+'">';
+  }
+  return out;
+}
+function coverCollageHTML(row, fk){
+  var its = coverCollageItems(row, fk);
+  if (!its) return '';
+  var inner = coverCollageItemsHTML(its);
+  return inner ? '<div class="cv-cl">'+inner+'</div>' : '';
+}
+
 /* v146：封面视口（缩放 / 位移）的**唯一换算处**。
    --------------------------------------------------------------------------
    以前「卡片样式」「表单里的初始内联样式」「拖拽/滑杆时的实时更新」三处各写一份尺寸换算，
@@ -7026,7 +7088,17 @@ function localUpsert(key, id, vals){
       /* v77fix：v 可能已经是 [{imageUrl,viewport}] 数组（直接把 store 里的 row 传进来时）。
          原来一律 String(v)，数组会被转成 '[object Object]'，封面直接消失且不可逆。
          数组原样保留；字符串才按「URL + _vp」包装。 */
-      if (Array.isArray(v)) row[f.k] = v;
+      /* v188：多图拼贴 —— 「封面」字段带 _items 时整组落库（layout 一并保留） */
+      var _its = (CL_FIELDS[key]===f.k) ? vals[f.k+'_items'] : null;
+      if (Array.isArray(_its) && _its.length){
+        row[f.k] = _its.filter(function(it){ return it && it.imageUrl; }).map(function(it){
+          var o = { imageUrl: String(it.imageUrl) };
+          if (it.viewport && it.viewport.s) o.viewport = it.viewport;
+          if (it.layout) o.layout = layoutClamp(it.layout);
+          return o;
+        });
+      }
+      else if (Array.isArray(v)) row[f.k] = v;
       else row[f.k] = v ? [{imageUrl:String(v), viewport:(vp && vp.s ? vp : vpDefault())}] : null;
     }
     else if (f.t==='multi') row[f.k] = (v && v.length) ? v : null;
@@ -7653,10 +7725,12 @@ function emptyHTML(title, tip){
 }
 /* v59：编号解析与排序（001/002…；允许字母后缀 005-A / 005-B；没有编号的排最后） */
 function numOf(r){ var v=parseInt(String(r['编号']||'').replace(/^[#＃]/,''),10); return isNaN(v)?null:v; }
-/* 拆出「数字基底 + 字母后缀」，如 005-A → {n:5, s:'A'}；无数字 → null */
+/* 拆出「数字基底 + 字母后缀」，如 005-A → {n:5, s:'A'}；无数字 → null
+   v192fix：后缀允许带连字符（005-A）。旧正则 ^(\d+)([A-Za-z]*) 在 '-' 处停住，
+   s 永远是空串 —— 同号形态（0037 / 0037-A）的区分排序一直没生效过。 */
 function numKey(r){
   var v=String(r['编号']||'').replace(/^[#＃]/,'').trim();
-  var m=/^(\d+)([A-Za-z]*)/.exec(v);
+  var m=/^(\d+)(?:-?([A-Za-z]+))?/.exec(v);
   if (!m) return null;
   return { n: parseInt(m[1],10), s: m[2]||'' };
 }
@@ -8537,9 +8611,12 @@ function collectionPosterHTML(r){
   var t=r['名称']||'未命名';
   var sub=(r['小类']||'')+(r['IP']?' · '+r['IP']:'');
   var no=String(r['编号']||'');
+  var _clh=coverCollageHTML(r);
   return '<div class="poster" data-act="item" data-key="collection" data-id="'+esc(r._id)+'"'+
     ' data-sp-bindable="database" data-sp-database-id="6xC81f403Az4cQm0QIX2TK">'+
-    '<div class="cover cv'+(hasCover(r)?'':' noimg')+(coverFit(r)==='center'?' cv-center':'')+'" style="'+coverStyle(r,t)+'">'+
+    /* v188：拼贴封面 —— 有 layout 时整层铺图，不走单图取景 */
+    '<div class="cover cv'+((_clh)?' cv-collage':'')+(hasCover(r)?'':' noimg')+((_clh?'':(coverFit(r)==='center'?' cv-center':'')))+'" style="'+(_clh?'background-color:#fff':coverStyle(r,t))+'">'+
+    _clh+
     (hasCover(r)?'':'<b>'+esc(String(t).slice(0,1))+'</b>')+
     '<span class="tag">'+esc(pkCardTag(r))+'</span>'+
     /* v132：只有「贴纸版」加角标 —— 冰箱贴版是默认版本，不加免得 1300 张卡都挂个牌子。
@@ -8764,12 +8841,14 @@ function renderCatMode(){
         var srows = seriesMap[sn];
         var se = store.series.rows.filter(function(r){ return r['系列名称']===sn; })[0];
         var sid = se ? se._id : '';
-        var cover = seriesCoverOf(se, sn, srows);
+        /* v189：系列自己的拼贴封面优先，否则走三级兜底 */
+        var _clh = coverCollageHTML(se, '系列封面');
+        var cover = _clh ? '' : seriesCoverOf(se, sn, srows);
         var subcats=ownedByCat(srows);
         var desc = Object.keys(subcats).map(function(k){ return k+' '+subcats[k]; }).join(' · ') || '0 件';
         h += '<div class="ipcard ipseries-card" data-act="seriesopen" data-id="'+esc(sid)+'"'+
           ' data-sp-bindable="database" data-sp-database-id="6xC81f403Az4cQm0QIX2TK">'+
-          '<div class="ph cv" style="'+cover+'">'+(cover?'':'<b>'+esc(String(sn).slice(0,1))+'</b>')+'</div>'+
+          '<div class="ph cv'+(_clh?' cv-collage':'')+'" style="'+(_clh?'background-color:#fff':cover)+'">'+_clh+((cover||_clh)?'':'<b>'+esc(String(sn).slice(0,1))+'</b>')+'</div>'+
           '<div class="bd"><strong>'+esc(sn)+'</strong><span>'+esc(desc)+'</span></div></div>';
       });
       h += '</div></div>';
@@ -8973,11 +9052,13 @@ function renderIpMode(){
         ' title="'+esc((folded?'展开':'折叠')+'「'+name+'」旗下的 '+kids.length+' 个子 IP')+'"'+
         ' aria-label="折叠 / 展开旗下子 IP"><span class="chev">'+(folded?'▸':'▾')+'</span></button>';
     }
+    /* v189：IP 自己的拼贴封面（IP图像 字段）优先 */
+    var _clh = coverCollageHTML(ip, 'IP图像');
     return '<div class="ipcard'+(kids.length?' ipparent':'')+(parentName?' ipchild':'')+'"'+
       ' data-act="ipopen" data-id="'+esc(ip._id)+'"'+
       (parentName?' title="属于「'+esc(parentName)+'」"':'')+
       ' data-sp-bindable="database" data-sp-database-id="6xC81f403Az4cQm0QIX2TK">'+
-      '<div class="ph cv" style="'+coverStyle(ip,name)+'">'+(hasCover(ip)?'':'<b>'+esc(String(name).slice(0,1))+'</b>')+'</div>'+
+      '<div class="ph cv'+(_clh?' cv-collage':'')+'" style="'+(_clh?'background-color:#fff':coverStyle(ip,name))+'">'+_clh+((_clh||hasCover(ip))?'':'<b>'+esc(String(name).slice(0,1))+'</b>')+'</div>'+
       '<div class="bd"><strong>'+esc(name)+'</strong><span>'+esc(desc)+'</span></div>'+fold+'</div>';
   }
   h += '<div class="ipgrid" style="--cs:'+csGet()+'">'+ tree.tops.map(function(tn){
@@ -9023,7 +9104,9 @@ function renderIpDetail(){
         : '')+
     '</div>'+
     '<div class="iphero">'+
-      '<div class="ph cv" style="'+coverStyle(ip,name)+'">'+(hasCover(ip)?'':'<b>'+esc(String(name).slice(0,1))+'</b>')+'</div>'+
+      /* v189：IP 自己的拼贴封面优先 */
+      (function(){ var _clh = coverCollageHTML(ip, 'IP图像');
+        return '<div class="ph cv'+(_clh?' cv-collage':'')+'" style="'+(_clh?'background-color:#fff':coverStyle(ip,name))+'">'+_clh+((_clh||hasCover(ip))?'':'<b>'+esc(String(name).slice(0,1))+'</b>')+'</div>'; })()+
       '<div><h3>'+esc(name)+'</h3>'+
       (ip['简介']?'<p>'+esc(ip['简介'])+'</p>':'')+
       (parent?'<p style="color:var(--muted)">上级 IP：'+esc(parent)+'</p>':'')+
@@ -9042,8 +9125,10 @@ function renderIpDetail(){
         var kitems = store.collection.rows.filter(function(r){ return String(r['IP']||'')===kn && LEGACY_BOOK_CATS.indexOf(r['大类'])<0; });
         var kby = ownedByCat(kitems);
         var kdesc = Object.keys(kby).map(function(k){ return k+' '+kby[k]; }).join(' · ') || '还没挂东西';
+        /* v189：子 IP 卡也吃拼贴封面 */
+        var _kcl = coverCollageHTML(kip, 'IP图像');
         return '<div class="ipcard" data-act="ipopen" data-id="'+esc(kip._id)+'">'+
-          '<div class="ph cv" style="'+coverStyle(kip,kn)+'">'+(hasCover(kip)?'':'<b>'+esc(String(kn).slice(0,1))+'</b>')+'</div>'+
+          '<div class="ph cv'+(_kcl?' cv-collage':'')+'" style="'+(_kcl?'background-color:#fff':coverStyle(kip,kn))+'">'+_kcl+((_kcl||hasCover(kip))?'':'<b>'+esc(String(kn).slice(0,1))+'</b>')+'</div>'+
           '<div class="bd"><strong>'+esc(kn)+'</strong><span>'+esc(kdesc)+'</span></div></div>';
       }).join('')+'</div></div>';
   }
@@ -9071,12 +9156,14 @@ function renderIpDetail(){
       var srows = seriesMap[sn];
       var se = store.series.rows.filter(function(r){ return r['系列名称']===sn; })[0];
       var sid = se ? se._id : '';
-      var cover = seriesCoverOf(se, sn, srows);
+      /* v189：系列自己的拼贴封面优先，否则走三级兜底 */
+      var _clh = coverCollageHTML(se, '系列封面');
+      var cover = _clh ? '' : seriesCoverOf(se, sn, srows);
       var subcats=ownedByCat(srows);
       var desc = Object.keys(subcats).map(function(k){ return k+' '+subcats[k]; }).join(' · ') || '0 件';
       h += '<div class="ipcard ipseries-card" data-act="seriesopen" data-id="'+esc(sid)+'"'+
         ' data-sp-bindable="database" data-sp-database-id="6xC81f403Az4cQm0QIX2TK">'+
-        '<div class="ph cv" style="'+cover+'">'+(cover?'':'<b>'+esc(String(sn).slice(0,1))+'</b>')+'</div>'+
+        '<div class="ph cv'+(_clh?' cv-collage':'')+'" style="'+(_clh?'background-color:#fff':cover)+'">'+_clh+((cover||_clh)?'':'<b>'+esc(String(sn).slice(0,1))+'</b>')+'</div>'+
         '<div class="bd"><strong>'+esc(sn)+'</strong><span>'+esc(desc)+'</span></div></div>';
     });
     h += '</div></div>';
@@ -11612,6 +11699,7 @@ document.addEventListener('click', function(ev){
     if (!editing) return;
     editing.vals[ik] = '';
     editing.vals[ik+'_vp'] = vpDefault();
+    if (editing.vals[ik+'_items']) delete editing.vals[ik+'_items'];   /* v188：清图 = 退出拼贴 */
     var iInp = document.querySelector('[data-f="' + ik + '"]');
     if (iInp){ iInp.value = ''; iInp.dispatchEvent(new Event('input', { bubbles:true })); }
     var iPrev = document.querySelector('[data-img-prev="' + ik + '"]');
@@ -12688,6 +12776,13 @@ function fieldVal(row, f){
         if (_ru) cvARLoad(_ru);
         editing.vals[f.k+'_vp'] = vpStamp(vpNorm(v[0].viewport, cvARState(_ru, v[0].imageUrl)));
       }
+      /* v188：拼贴封面把整组条目带进编辑区（排版器与保存链路都从这读） */
+      if (editing && CL_FIELDS[editing.key]===f.k){
+        var _clIts = coverCollageItems(v);
+        if (_clIts){
+          try { editing.vals[f.k+'_items'] = JSON.parse(JSON.stringify(_clIts)); } catch(e){}
+        }
+      }
       return v[0].imageUrl;
     }
     return '';
@@ -13179,6 +13274,7 @@ function wireFormControls(host, saveDraft){
         if (!dataUrl){ if (note) note.textContent='这张图读不出来，换个文件试试'; return; }
         editing.vals[k]=dataUrl;
         editing.vals[k+'_vp']=vpDefault();
+        if (editing.vals[k+'_items']) delete editing.vals[k+'_items'];   /* v188：换成单图 = 退出拼贴 */
         var urlInput=host.querySelector('[data-f="'+k+'"]'); if (urlInput) urlInput.value=dataUrl;
         var prev=host.querySelector('[data-img-prev="'+k+'"]');
         if (prev) setImgPreview(prev, dataUrl, k);
@@ -13412,6 +13508,16 @@ function wireFormControls(host, saveDraft){
       var note=host.querySelector('[data-img-note="'+k+'"]'); if (note) note.textContent='正在压缩…';
       compressImage(file, 800, function(dataUrl){
         if (!dataUrl){ if (note) note.textContent='这张图读不出来，换个文件试试'; return; }
+        /* v190：拼贴字段的粘贴 = 往拼贴里加一张（不再砸掉拼贴状态）。
+           clSetMode 等是同一函数作用域里的 var，表单构建时已赋值，这里闭包可用 */
+        var _pIts = (editing && editing.vals && Array.isArray(editing.vals[k+'_items'])) ? editing.vals[k+'_items'] : null;
+        if (CL_FIELDS[editing && editing.key] === k && _pIts && _pIts.length){
+          _pIts.push({ imageUrl: dataUrl, layout: { x: 6*(_pIts.length % 5), y: 6*(_pIts.length % 5), w: 60 } });
+          clSetMode(true); cvClear(prev); clRenderEdit(); clSelect(_pIts.length - 1);
+          if (note) note.textContent='已加入拼贴（第 '+_pIts.length+' 张）· 直接拖动 / 拖右下角圆点缩放';
+          if (saveDraft) saveDraft();
+          return;
+        }
         editing.vals[k]=dataUrl; editing.vals[k+'_vp']=vpDefault();
         var urlInput=host.querySelector('[data-f="'+k+'"]'); if (urlInput) urlInput.value=dataUrl;
         setImgPreview(prev, dataUrl, k);
@@ -13431,12 +13537,229 @@ function wireFormControls(host, saveDraft){
         var note=host.querySelector('[data-img-note="'+k+'"]'); if (note) note.textContent='正在压缩…';
         compressImage(file, 800, function(dataUrl){
           if (!dataUrl){ if (note) note.textContent='这张图读不出来，换个文件试试'; return; }
+          /* v190：拼贴字段的粘贴 = 加一张进拼贴（与预览框粘贴同一行为） */
+          var _uIts = (editing && editing.vals && Array.isArray(editing.vals[k+'_items'])) ? editing.vals[k+'_items'] : null;
+          if (CL_FIELDS[editing && editing.key] === k && _uIts && _uIts.length){
+            _uIts.push({ imageUrl: dataUrl, layout: { x: 6*(_uIts.length % 5), y: 6*(_uIts.length % 5), w: 60 } });
+            clSetMode(true); cvClear(prev); clRenderEdit(); clSelect(_uIts.length - 1);
+            if (note) note.textContent='已加入拼贴（第 '+_uIts.length+' 张）';
+            if (saveDraft) saveDraft();
+            return;
+          }
           editing.vals[k]=dataUrl; editing.vals[k+'_vp']=vpDefault();
+          if (editing.vals[k+'_items']) delete editing.vals[k+'_items'];   /* 换成单图 = 退出拼贴 */
           urlInp.value=dataUrl; setImgPreview(prev, dataUrl, k);
           if (note) note.textContent='已压到约 '+Math.round(dataUrl.length/1024)+' KB';
           if (saveDraft) saveDraft();
         });
       });
+    }
+    /* ===== v188/v189：多图拼贴排版（系列→系列封面、IP→IP图像；按 CL_FIELDS 查）=====
+       数据：editing.vals[<字段>_items] = [{imageUrl, layout:{x,y,w}, viewport?}]
+       x/y = 图块左上角在封面框里的百分比；w = 宽度百分比（高按图片比例自动跟随）。
+       数组顺序 = 上下层顺序（越靠后越在上，「置顶」= 挪到末尾）。
+       保存时整组落库（见 localUpsert 的 img 分支）；卡片/详情按 layout 渲染。 */
+    if (CL_FIELDS[editing && editing.key] === k && !prev._clWired){
+      prev._clWired = true;
+      var _clK = k;                          /* 字段名参数化：同一个排版器服务 系列/IP 的 img 字段 */
+      var _clWrap = prev.closest('.imgwrap') || prev.parentNode;
+      var _clLay = prev.querySelector('[data-cl-layer]');
+      var _clSel = -1, _clDrag = null;
+      var clIts = function(){
+        return (editing && editing.vals && Array.isArray(editing.vals[_clK+'_items'])) ? editing.vals[_clK+'_items'] : null;
+      };
+      /* 单图 → 拼贴：把当前封面包成第一个图块（保留它的取景，退回单图时还原） */
+      var clEnsure = function(){
+        if (!editing) return null;
+        if (!Array.isArray(editing.vals[_clK+'_items'])){
+          var u0 = String(editing.vals[_clK] || '');
+          if (!u0) return null;
+          var it0 = { imageUrl: u0, layout: { x:0, y:0, w:100 } };
+          if (editing.vals[_clK+'_vp'] && editing.vals[_clK+'_vp'].s) it0.viewport = editing.vals[_clK+'_vp'];
+          editing.vals[_clK+'_items'] = [it0];
+        }
+        editing.vals[_clK+'_items'] = editing.vals[_clK+'_items'].filter(function(it){ return it && it.imageUrl; });
+        return editing.vals[_clK+'_items'].length ? editing.vals[_clK+'_items'] : null;
+      };
+      /* 头图同步：items[0] 就是单图字段看到的那张（下载/外置等读取路径都走它） */
+      var clSyncHead = function(){
+        var its = clIts();
+        var u = (its && its.length) ? String(its[0].imageUrl) : '';
+        if (editing && editing.vals) editing.vals[_clK] = u;
+        var inp = host.querySelector('[data-f="'+_clK+'"]');
+        if (inp && inp.value !== u) inp.value = u;
+      };
+      var clSelect = function(i){
+        _clSel = i;
+        if (_clLay) _clLay.querySelectorAll('.cl-it').forEach(function(el){
+          el.classList.toggle('on', parseInt(el.getAttribute('data-cli'),10) === i);
+        });
+        if (_clWrap) _clWrap.querySelectorAll('[data-cl-sel]').forEach(function(b){ b.disabled = (i < 0); });
+      };
+      /* 编辑态 DOM：每张图一个可拖拽的 .cl-it（图 + 右下角缩放柄） */
+      var clRenderEdit = function(){
+        if (!_clLay) return;
+        var its = clIts() || [];
+        var h = '';
+        for (var i=0;i<its.length;i++){
+          var u = resolveImgUrl(its[i].imageUrl); if (!u) continue;
+          var l = layoutClamp(its[i].layout);
+          h += '<div class="cl-it'+(i===_clSel?' on':'')+'" data-cli="'+i+'" style="left:'+l.x+'%;top:'+l.y+'%;width:'+l.w+'%;z-index:'+(i+1)+'">'+
+               '<img src="'+String(u).replace(/"/g,'&quot;')+'" alt="" draggable="false">'+
+               '<i class="cl-rs" title="拖动缩放"></i></div>';
+        }
+        _clLay.innerHTML = h;
+      };
+      /* 静态 DOM（完成排版后 / 打开表单时）：和卡片同一套画法 */
+      var clRenderStatic = function(){
+        if (!_clLay) return;
+        _clLay.innerHTML = coverCollageItemsHTML(clIts() || []);
+      };
+      var clSetMode = function(editingOn){
+        if (!_clWrap) return;
+        _clWrap.classList.add('cl-on');
+        _clWrap.classList.toggle('cl-edit', !!editingOn);
+        var bar = _clWrap.querySelector('[data-cl-bar]');
+        if (bar) bar.hidden = false;
+      };
+      /* 退回单图：取第一张（连同它进拼贴前保存的取景）还原成普通封面 */
+      var _clRevert = function(){
+        var its = clIts();
+        var first = (its && its.length) ? String(its[0].imageUrl) : '';
+        var vp0 = (its && its.length) ? its[0].viewport : null;
+        if (editing && editing.vals){
+          delete editing.vals[_clK+'_items'];
+          editing.vals[_clK] = first;
+          editing.vals[_clK+'_vp'] = (vp0 && vp0.s) ? vp0 : vpDefault();
+        }
+        if (_clWrap){
+          _clWrap.classList.remove('cl-on','cl-edit');
+          var bar = _clWrap.querySelector('[data-cl-bar]'); if (bar) bar.hidden = true;
+        }
+        if (_clLay) _clLay.innerHTML = '';
+        var inp = host.querySelector('[data-f="'+_clK+'"]'); if (inp) inp.value = first;
+        cvClear(prev);
+        setImgPreview(prev, first, _clK);
+        if (saveDraft) saveDraft();
+      };
+      if (_clLay){
+        _clLay.addEventListener('pointerdown', function(e){
+          if (!_clWrap || !_clWrap.classList.contains('cl-edit')) return;
+          var its = clIts(); if (!its || !its.length) return;
+          var t = e.target;
+          var itEl = t.closest ? t.closest('.cl-it') : null;
+          if (!itEl){ clSelect(-1); return; }
+          var i = parseInt(itEl.getAttribute('data-cli'), 10);
+          if (!(i >= 0 && i < its.length)) return;
+          clSelect(i);
+          var rc = _clLay.getBoundingClientRect();
+          _clDrag = { i:i, rs:!!(t.closest && t.closest('.cl-rs')),
+            x0:e.clientX, y0:e.clientY, l:layoutClamp(its[i].layout),
+            wpx:Math.max(1, rc.width), hpx:Math.max(1, rc.height) };
+          try { _clLay.setPointerCapture(e.pointerId); } catch(err){}
+          e.preventDefault();
+        });
+        _clLay.addEventListener('pointermove', function(e){
+          var d = _clDrag; if (!d) return;
+          var its = clIts();
+          if (!its || !its[d.i]){ _clDrag = null; return; }
+          var dx = (e.clientX - d.x0) * 100 / d.wpx;
+          var dy = (e.clientY - d.y0) * 100 / d.hpx;
+          var l = d.rs ? layoutClamp({ x:d.l.x, y:d.l.y, w:d.l.w + dx })
+                       : layoutClamp({ x:d.l.x + dx, y:d.l.y + dy, w:d.l.w });
+          its[d.i].layout = l;
+          var el = _clLay.querySelector('.cl-it[data-cli="'+d.i+'"]');
+          if (el){ el.style.left = l.x+'%'; el.style.top = l.y+'%'; el.style.width = l.w+'%'; }
+        });
+        var _clUp = function(){
+          if (!_clDrag) return;
+          _clDrag = null;
+          if (saveDraft) saveDraft();
+        };
+        _clLay.addEventListener('pointerup', _clUp);
+        _clLay.addEventListener('pointercancel', _clUp);
+      }
+      /* v190：静态拼贴态点图 = 直接进编辑并选中那张（点谁就编谁）。
+         静态态下层是 pointer-events:none，点击落在 prev 上，这里在 prev 上做矩形命中 */
+      prev.addEventListener('click', function(e){
+        if (!_clWrap || !_clWrap.classList.contains('cl-on') || _clWrap.classList.contains('cl-edit')) return;
+        var its = clIts(); if (!its || !its.length || !_clLay) return;
+        var kids = _clLay.children, hit = -1;
+        for (var i = kids.length - 1; i >= 0; i--){
+          var r = kids[i].getBoundingClientRect();
+          if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom){ hit = i; break; }
+        }
+        if (hit < 0 || hit >= its.length) return;
+        clSetMode(true);
+        cvClear(prev);
+        clRenderEdit(); clSelect(hit);
+      });
+      if (_clWrap){
+        _clWrap.querySelectorAll('[data-cl]').forEach(function(b){
+          b.onclick = function(){
+            var act = b.getAttribute('data-cl');
+            if (act === 'edit'){
+              var its = clEnsure();
+              if (!its){ toast('先给这条记录加一张图片，再点「多图排版」'); return; }
+              clSetMode(true);
+              cvClear(prev);   /* v190：进排版后底图取景变量清掉，避免底图从图块缝里透出来 */
+              clRenderEdit(); clSelect(-1);
+            } else if (act === 'done'){
+              clSetMode(false);
+              clRenderStatic(); clSelect(-1); clSyncHead();
+              if (saveDraft) saveDraft();
+              toast('排版已记录（点「保存」后手机端可见）');
+            } else if (act === 'revert'){
+              _clRevert();
+              toast('已退回单图封面');
+            } else if (act === 'add'){
+              var fi = _clWrap.querySelector('[data-cl-file]');
+              if (fi) fi.click();
+            } else if (act === 'top'){
+              var its2 = clIts();
+              if (!its2 || _clSel < 0 || _clSel >= its2.length) return;
+              its2.push(its2.splice(_clSel, 1)[0]);
+              _clSel = its2.length - 1;
+              clRenderEdit(); clSelect(_clSel);
+              if (saveDraft) saveDraft();
+            } else if (act === 'del'){
+              var its3 = clIts();
+              if (!its3 || _clSel < 0 || _clSel >= its3.length) return;
+              its3.splice(_clSel, 1);
+              _clSel = -1;
+              if (!its3.length){ _clRevert(); toast('图都删完了，已退回单图封面'); return; }
+              clRenderEdit(); clSelect(-1); clSyncHead();
+              if (saveDraft) saveDraft();
+            }
+          };
+        });
+        var _clFile = _clWrap.querySelector('[data-cl-file]');
+        if (_clFile) _clFile.onchange = function(){
+          var its = clEnsure();
+          if (!its){ _clFile.value=''; return; }
+          var files = Array.prototype.slice.call(_clFile.files || []);
+          _clFile.value = '';
+          if (!files.length) return;
+          clSetMode(true);
+          cvClear(prev);   /* v190：同上，清掉单图底图 */
+          var tip = _clWrap.querySelector('[data-cl-tip]');
+          var doneN = 0;
+          files.forEach(function(file){
+            compressImage(file, 800, function(dataUrl){
+              doneN++;
+              if (dataUrl){
+                its.push({ imageUrl: dataUrl, layout: { x: 6*(its.length % 5), y: 6*(its.length % 5), w: 60 } });
+              }
+              if (tip) tip.textContent = '已加入 ' + doneN + '/' + files.length;
+              if (doneN >= files.length){
+                clRenderEdit(); clSelect(its.length - 1); clSyncHead();
+                if (tip) tip.textContent = '拖动移动 · 拖右下角圆点缩放 · 点一下选中';
+                if (saveDraft) saveDraft();
+              }
+            });
+          });
+        };
+      }
     }
   });
 }
@@ -13748,8 +14071,9 @@ function seriesAddPrefill(se){
 function sortByNo(items){
   function key(r){
     var v=String(r['编号']||'').replace(/^[#＃]/,'').trim();
-    var m=/^(\d+)([A-Za-z]*)/.exec(v);
-    return { n: m? parseInt(m[1],10) : 99999, s: m? m[2] : '' };
+    /* v192fix：与 numKey 同步 —— 后缀允许带连字符（005-A），旧正则在 '-' 处停住拿不到字母后缀 */
+    var m=/^(\d+)(?:-?([A-Za-z]+))?/.exec(v);
+    return { n: m? parseInt(m[1],10) : 99999, s: m? (m[2]||'') : '' };
   }
   return items.slice().sort(function(a,b){
     var ka=key(a), kb=key(b);
@@ -13806,11 +14130,13 @@ function renderSeriesMode(){
     if (pkIsVerSeries(se)) items=items.filter(function(r){ return pkVerOf(r)===pkCurVer(); });
     var owned=ownedCount(items);
     var pct= target? Math.min(100, Math.round(owned/target*100)) : 0;
-    /* v163：系列自己没封面时用第一「弹」的封面（re-ment），再没有才退回名字首字 */
-    var _scv = seriesCoverOf(se, name, items);
+    /* v163：系列自己没封面时用第一「弹」的封面（re-ment），再没有才退回名字首字
+       v189：系列自己设了拼贴封面 → 整层铺图，不走单图取景 */
+    var _clh = coverCollageHTML(se, '系列封面');
+    var _scv = _clh ? '' : seriesCoverOf(se, name, items);
     return '<div class="ipcard" data-act="seriesopen" data-id="'+esc(se._id)+'"'+
       ' data-sp-bindable="database" data-sp-database-id="6xC81f403Az4cQm0QIX2TK">'+
-      '<div class="ph cv" style="'+_scv+'">'+(_scv?'':'<b>'+esc(String(name).slice(0,1))+'</b>')+'</div>'+
+      '<div class="ph cv'+(_clh?' cv-collage':'')+'" style="'+(_clh?'background-color:#fff':_scv)+'">'+_clh+((_scv||_clh)?'':'<b>'+esc(String(name).slice(0,1))+'</b>')+'</div>'+
       '<div class="bd"><strong>'+esc(name)+'</strong>'+
         '<span>'+esc(se['所属IP']||'未绑 IP')+'</span>'+
         (target
@@ -13842,9 +14168,11 @@ function seriesCloudWall(rows, cols){
     var wishTag = isWished
       ? '<span class="wish-tag wished" data-act="serieswish" data-id="'+esc(r._id)+'" title="点此取消想要">已想要</span>'
       : '<span class="wish-tag" data-act="serieswish" data-id="'+esc(r._id)+'">点击想要</span>';
+    var _clh=coverCollageHTML(r);
     return '<div class="poster" data-act="item" data-key="collection" data-id="'+esc(r._id)+'"'+
       ' data-sp-bindable="database" data-sp-database-id="6xC81f403Az4cQm0QIX2TK">'+
-      '<div class="cover cv'+(hasCover(r)?'':' noimg')+(coverFit(r)==='center'?' cv-center':'')+'" style="'+coverStyle(r,t)+'">'+
+      '<div class="cover cv'+((_clh)?' cv-collage':'')+(hasCover(r)?'':' noimg')+((_clh?'':(coverFit(r)==='center'?' cv-center':'')))+'" style="'+(_clh?'background-color:#fff':coverStyle(r,t))+'">'+
+      _clh+
       (hasCover(r)?'':'<b>'+esc(String(t).slice(0,1))+'</b>')+
       '<span class="tag">'+esc(pkCardTag(r))+'</span>'+
       /* v132：只有「贴纸版」加角标 —— 冰箱贴版是默认版本，不加免得 1300 张卡都挂个牌子。
@@ -14006,6 +14334,11 @@ function pkSortItems(items){
     if (na!==nb) return na-nb;
     var fa = pkFormKey(a), fb = pkFormKey(b);
     if (fa!==fb) return fa-fb;
+    /* v192：没有 formCode 的图鉴系列（如掌心Fit 毛绒），同号时按「编号字母后缀」排
+       （0037 → 0037-A → 0037-B）—— 基础形态（无后缀）在前；冰箱贴等有 formCode 的不受影响 */
+    var ka = numKey(a), kb = numKey(b);
+    var sa = (ka && ka.s) || '', sb = (kb && kb.s) || '';
+    if (sa!==sb) return sa<sb?-1:1;
     return String(a['名称']||'').localeCompare(String(b['名称']||''),'zh');
   });
 }
@@ -14069,13 +14402,15 @@ function renderSeriesDetail(){
     miss = target ? missingNos(pkSlots.map(function(e){ return { '编号': String(e.no) }; }), target) : [];
   }
   /* v163：系列页头那张封面也走三级兜底（系列 → 第一弹 → 第一件物品），
-     否则 re-ment 这类「封面挂在弹上」的系列页头是一块空白。用全量 items（不受筛选影响）。 */
-  var _heroCov = seriesCoverOf(se, name, seriesItems(name));
+     否则 re-ment 这类「封面挂在弹上」的系列页头是一块空白。用全量 items（不受筛选影响）。
+     v189：系列自己的拼贴封面最优先。 */
+  var _heroCl = coverCollageHTML(se, '系列封面');
+  var _heroCov = _heroCl ? '' : seriesCoverOf(se, name, seriesItems(name));
   var h='<section class="panel" data-sp-bindable="database" data-sp-database-id="6xC81f403Az4cQm0QIX2TK">'+
     '<div class="panel-head"><div><h2>'+esc(name)+'</h2>'+
     '<div class="hint">'+(target? '系列总数量 '+target+' 件 · 在库 '+cntAll+' 件' : '在库 '+cntAll+' 件')+'</div></div>'+modeSeg()+'</div>'+
     '<div class="iphero">'+
-      '<div class="ph cv" style="'+_heroCov+'">'+(_heroCov?'':'<b>'+esc(String(name).slice(0,1))+'</b>')+'</div>'+
+      '<div class="ph cv'+(_heroCl?' cv-collage':'')+'" style="'+(_heroCl?'background-color:#fff':_heroCov)+'">'+_heroCl+((_heroCov||_heroCl)?'':'<b>'+esc(String(name).slice(0,1))+'</b>')+'</div>'+
       '<div><h3>'+esc(name)+'</h3>'+
       (se['所属IP']?'<p>IP · '+esc(se['所属IP'])+'</p>':'')+
       (se['说明']?'<p>'+esc(se['说明'])+'</p>':'')+
@@ -14718,6 +15053,12 @@ function openForm(key, id, opts){
             && !(opts && opts.prefill && opts.prefill['大类']!=null)) return;
         if (k in editing.vals) editing.vals[k] = d[k];
       });
+      /* v188/v189：拼贴条目也走草稿 —— fieldVal 只在「记录本身是拼贴」时才种 _items，
+         单图改成拼贴后没保存就关掉的情况，靠这里把草稿里的条目捡回来 */
+      var _clk = CL_FIELDS[key];
+      if (_clk && Array.isArray(d[_clk+'_items']) && d[_clk+'_items'].length){
+        editing.vals[_clk+'_items'] = d[_clk+'_items'];
+      }
     }
     /* v175：草稿里的封面位移也要过一遍夹取。
        草稿是老老实实 JSON 存下来的，老版本（没有夹取 / 夹取依赖图片长宽比）会把
@@ -15245,8 +15586,12 @@ function fieldHTML(f, v){
       '</div>';
   } else if (f.t==='img'){
     var vp = vpNorm(editing && editing.vals && editing.vals[f.k+'_vp']);
+    /* v188/v189：多图拼贴 —— CL_FIELDS 命中的字段（系列封面 / IP图像；collection 已撤）带 _items 时预览整层铺图 */
+    var _clField = (f.t==='img' && CL_FIELDS[editing && editing.key] === f.k);
+    var _clItems = (_clField && editing && editing.vals) ? editing.vals[f.k+'_items'] : null;
+    var _clOn = !!(Array.isArray(_clItems) && _clItems.length);
     /* v170：预览一律和卡片同一套（`NN% auto` + 取景层位移）—— 编辑页看到的就是卡片上的 */
-    var prevStyle = cvDecls(resolveImgUrl(v), vp);
+    var prevStyle = _clOn ? 'background-color:#fff' : cvDecls(resolveImgUrl(v), vp);
     /* v173：把图片长宽比预热进缓存 —— 「放大后不出白边」的夹取要用它；
        放在这里（字段构建时）而不是只在 setImgPreview 里，因为**打开表单时预览是内联渲染的**，
        不走 setImgPreview。不预热的话，用户一进来就拖，夹取会因拿不到比例而跳过。 */
@@ -15282,13 +15627,33 @@ function fieldHTML(f, v){
     });
     var hasV = !!v;
     var _cent = (vp && vp.fit === 'center');   /* v182：居中模式（无背景物品） */
-    body='<div class="imgwrap" data-k="'+f.k+'" data-has-img="'+(hasV?1:0)+'">'+
-      '<div class="imgprev cv'+(_cent?' cv-center':'')+'" data-img-prev="'+f.k+'" tabindex="0" title="可拖拽移动、滚轮缩放、方向键微调、Ctrl+V 粘贴图片" style="'+prevStyle+'">'+
-      /* v75fix：封面框右上角「✕」——一键清掉当前这张图 */
-      (v?'<button type="button" class="imgdel" data-act="imgdel" data-k="'+esc(f.k)+'" title="清除这张图片">✕</button>':'')+
-      '<div class="imgvp-hint" '+(v?'':'hidden')+'>'+(_cent?'居中模式（无白条）· 可拖动移动 · 滑杆/滚轮缩放 30–180% · 双击重置':'铺满模式（有白条）· 拖动移动 · 滑杆/滚轮缩放 30–180% · 双击重置')+'</div>'+
+    body='<div class="imgwrap'+(_clOn?' cl-on':'')+'" data-k="'+f.k+'" data-has-img="'+((hasV||_clOn)?1:0)+'">'+
+      '<div class="imgprev cv'+(_clOn?' cv-collage':(_cent?' cv-center':''))+'" data-img-prev="'+f.k+'" tabindex="0" title="可拖拽移动、滚轮缩放、方向键微调、Ctrl+V 粘贴图片" style="'+prevStyle+'">'+
+      /* v188：拼贴层（CL_FIELDS 命中的字段常驻；进入排版后在这里画可拖拽的图块） */
+      (_clField ? '<div class="cl-layer" data-cl-layer="'+esc(f.k)+'">'+(_clOn?coverCollageItemsHTML(_clItems):'')+'</div>' : '')+
+      /* v191：居中模式下的十字定位线（纯视觉辅助，不吃点击；非居中模式由 CSS 隐藏） */
+      '<i class="cv-cross" aria-hidden="true"><b></b></i>'+
+      /* v75fix：封面框右上角「✕」——一键清掉当前这张图（拼贴模式下由 CSS 收起） */
+      ((!_clOn && v)?'<button type="button" class="imgdel" data-act="imgdel" data-k="'+esc(f.k)+'" title="清除这张图片">✕</button>':'')+
+      '<div class="imgvp-hint" '+((!_clOn && v)?'':'hidden')+'>'+(_cent?'居中模式（无白条）· 可拖动移动 · 滑杆/滚轮缩放 30–180% · 双击重置':'铺满模式（有白条）· 拖动移动 · 滑杆/滚轮缩放 30–180% · 双击重置')+'</div>'+
       '</div>'+
-      '<div class="imgvp-bar'+(_cent?' fit-center':'')+'" '+(v?'':'hidden')+'>'+
+      /* v188：拼贴工具条（CL_FIELDS 命中的字段才有；cl-on 时取代单图缩放栏） */
+      (_clField ?
+        '<div class="cl-bar" data-cl-bar="'+esc(f.k)+'"'+(_clOn?'':' hidden')+'>'+
+          '<div class="cl-tools">'+
+            '<button type="button" class="btn ghost xs" data-cl="add">＋ 添加图片</button>'+
+            '<button type="button" class="btn ghost xs" data-cl="top" data-cl-sel disabled>置顶</button>'+
+            '<button type="button" class="btn ghost xs" data-cl="del" data-cl-sel disabled>删除</button>'+
+            '<button type="button" class="btn ghost xs" data-cl="done">完成</button>'+
+            '<input type="file" accept="image/*" multiple data-cl-file="'+esc(f.k)+'" hidden>'+
+          '</div>'+
+          '<div class="cl-modes">'+
+            '<button type="button" class="btn ghost xs" data-cl="edit">编辑排版</button>'+
+            '<button type="button" class="btn ghost xs" data-cl="revert">退回单图</button>'+
+            '<span class="cl-tip" data-cl-tip>拖动移动 · 拖右下角圆点缩放 · 点一下选中</span>'+
+          '</div>'+
+        '</div>' : '')+
+      '<div class="imgvp-bar'+(_cent?' fit-center':'')+'" '+((!_clOn && v)?'':'hidden')+'>'+
         /* v182/v184：居中模式 = **无白条模式**（图完整装进框、卡片下方不留白条）；两种模式都可缩放 + 可拖动 */
         '<label class="imgvp-fit"><input type="checkbox" data-img-fit="'+f.k+'"'+(_cent?' checked':'')+'> <b>居中模式（无白条）</b><span>适合无背景物品：图完整装进框，展示卡下方不留白条（药丸浮在图上）。可缩放、可拖动。</span></label>'+
         '<div class="imgvp-sliderwrap">'+
@@ -15312,7 +15677,10 @@ function fieldHTML(f, v){
       /* v75fix：下载按钮挪进这一行，夹在「链接输入框」和「上传」之间 */
       '<div class="imgrow"><input data-f="'+f.k+'" type="text" value="'+esc(v)+'" placeholder="'+esc(f.ph||'图片链接')+'" autocomplete="off">'+
       '<button type="button" class="btn ghost sm imgdl-btn" data-act="dlcover" data-k="'+esc(f.k)+'" title="把左边链接里的图片下载下来，直接显示在封面框里">⬇ 下载</button>'+
-      '<label class="btn ghost sm upl" for="up_'+f.k+'">上传<input id="up_'+f.k+'" type="file" accept="image/*" data-img-file="'+f.k+'" hidden></label></div>'+
+      '<label class="btn ghost sm upl" for="up_'+f.k+'">上传<input id="up_'+f.k+'" type="file" accept="image/*" data-img-file="'+f.k+'" hidden></label>'+
+      /* v188/v189：多图排版入口（CL_FIELDS 命中的字段才有；点了进入拼贴编辑） */
+      (_clField ? '<button type="button" class="btn ghost sm" data-cl="edit" title="把多张图拼进同一个封面：自由拖放位置、拖右下角调大小">多图排版</button>' : '')+
+      '</div>'+
       '<span class="imgnote" data-img-note="'+f.k+'">上传的图会先在浏览器里压到长边 800px 再存；也可以直接粘贴图片</span>'+
       /* v67：外链封面一键落盘 —— 抓取/扫码带回来的豆瓣等外链只是个网址，
          换设备、手机端、或者对方防盗链时就打不开。点上面「⬇ 下载」即可存进 data/images。 */
@@ -16654,6 +17022,7 @@ function openItemDetail(key, id){
   var cat=row['大类']||'', sub=row['小类']||'', ipName=row['IP']||'';
   var loc=row['存储地点']||'', ch=row['购入渠道']||'';
   var price=num(row['购入价格']), date=dstr(row['购入日期']);
+  var _clh=coverCollageHTML(row);   /* v188：拼贴封面整层铺图 */
   function ed(field, shown){
     return '<b class="dq" data-edin="'+field+'" title="单击编辑">'+shown+'<span class="edhint">✎</span></b>';
   }
@@ -16677,8 +17046,9 @@ function openItemDetail(key, id){
     '<div class="dbody'+(ui.detailAttOpen?' attopen':'')+'">'+
     /* 大封面（点一下看原图）；有附件时右下角挂一个附件按钮 */
     '<div class="dbig-wrap">'+
-      '<div class="dbig cv'+(hasCover(row)?'':' noimg')+(coverFit(row)==='center'?' cv-center':'')+'" style="'+coverStyle(row,title)+'"'+
+      '<div class="dbig cv'+((_clh)?' cv-collage':'')+(hasCover(row)?'':' noimg')+((_clh?'':(coverFit(row)==='center'?' cv-center':'')))+'" style="'+(_clh?'background-color:#fff':coverStyle(row,title))+'"'+
         ' title="点一下看大图">'+
+        _clh+
         (hasCover(row)?'':'<b>'+esc(String(title).slice(0,1))+'</b>')+
       '</div>'+
       (atts.length?'<button type="button" class="dbig-att'+(ui.detailAttOpen?' on':'')+'" data-act="datt"'+
@@ -17513,6 +17883,8 @@ if (document.readyState==='loading'){ document.addEventListener('DOMContentLoade
 window.__store = store;
 window.__ui = ui;
 window.__render = render;
+window.__openForm = openForm;                                   /* v188：无头验收用 */
+window.__getEditing = function(){ return editing; };            /* v188：无头验收用 */
 
 /* ====================================================================
    3D 点阵地球 + 宇宙星空  (注入到主 IIFE 内，可直接调用同作用域变量)

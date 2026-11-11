@@ -168,7 +168,9 @@ async function main() {
   /* ⚠️ 正则写在模板字符串里：反斜杠必须写两条（\\s）—— 只写一条会被模板字符串当转义吃掉，
      变成 /--cvis*:s*url(/ 这种废正则（真踩过）。 */
   ok(await ev(`(function(){ var a=document.querySelector('.dbig').getAttribute('style')||'';
-    return /--cvi\\s*:\\s*url\\(/.test(a) && /--cvs\\s*:\\s*\\d+% auto/.test(a); })()`),
+    /* v176：--cvs 已改成 cover × s（calc(max(100%, calc(100cqh * A)) * s) auto），
+       不再是 \\d+% auto ⇒ 只要求「有 --cvs 且以 auto 结尾」。 */
+    return /--cvi\\s*:\\s*url\\(/.test(a) && /--cvs\\s*:\\s*\\S.*\\bauto\\b/.test(a); })()`),
     '大封面用的是这件东西的图（取景层 --cvi / --cvs 已下发）');
   ok(await ev(`(function(){var n=document.querySelector('.dname'); return !!n && n.textContent.indexOf('测试手办')>=0;})()`),
     '名称在');
@@ -177,8 +179,11 @@ async function main() {
 
   /* ---------- ② 第一行：状态药丸 ---------- */
   console.log('\n[②] 第一行：状态（可点切换）');
-  ok(await ev(`document.querySelectorAll('.dstat .dstat-btn').length === 3`),
-    '三个药丸：在库 / 云游 / 想收');
+  /* v187：「已预订」也补成药丸了（它是挂在云游上的附加态）⇒ 4 个 */
+  ok(await ev(`document.querySelectorAll('.dstat .dstat-btn').length === 4`),
+    '四个药丸：在库 / 云游 / 想收 / 已预订');
+  ok(await ev(`!!document.querySelector('.dstat-btn[data-dstat="已预订"]')`),
+    '★ v187：多了「已预订」药丸（状态里有它时能看出来）');
   ok(await ev(`(function(){var b=document.querySelector('.dstat-btn[data-dstat="在库"]'); return !!b && b.classList.contains('on');})()`),
     '当前是「在库」→ 它亮着');
   await clickAt('.dstat-btn[data-dstat="想收"]');
@@ -330,6 +335,71 @@ async function main() {
 
   const errs = JSON.parse(await ev('JSON.stringify(window.__errs||[])') || '[]');
   ok(errs.length === 0, '页面没有 JS 报错' + (errs.length ? '：' + JSON.stringify(errs) : ''));
+
+  /* ---------- ⑧ v187：手机端详情默认「精简」 ---------- */
+  console.log('\n[⑧] 手机端详情：默认只留「封面 + 名称 + 已选状态」，其余收起');
+  if (await ev(`!!document.querySelector('.detail-sheet')`)) { await clickAt('[data-x="1"]'); await sleep(320); }
+  await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await sleep(450);
+  await clickAt('.poster[data-id="d1"]');
+  await sleep(650);
+
+  const m1 = JSON.parse(await ev(`(function(){
+    var sh=document.querySelector('.detail-sheet'); if(!sh) return '{}';
+    var more=sh.querySelector('.dmore');
+    var vis=function(el){ return !!el && getComputedStyle(el).display !== 'none'; };
+    var pills=[].slice.call(sh.querySelectorAll('.dstat-btn'));
+    return JSON.stringify({
+      hasSheet: true,
+      moreDisplay: more? getComputedStyle(more).display : 'no-btn',
+      moreText: more? (more.querySelector('.dmore-t')||{}).textContent : '',
+      quick: vis(sh.querySelector('.dquick')),
+      actions: vis(sh.querySelector('.sheet-actions')),
+      dOpen: sh.classList.contains('d-open'),
+      pillsTotal: pills.length,
+      pillsOn: pills.filter(function(p){ return p.classList.contains('on'); }).length,
+      pillsHidden: pills.filter(function(p){ return !p.classList.contains('on') && getComputedStyle(p).display === 'none'; }).length
+    });
+  })()`));
+  ok(m1.hasSheet === true, '详情页打开了');
+  ok(m1.moreDisplay !== 'none' && m1.moreDisplay !== 'no-btn', '★ 手机端出现「显示更多」按钮（' + m1.moreDisplay + '）');
+  ok(m1.moreText === '显示更多', '按钮文案是「显示更多」：' + m1.moreText);
+  ok(m1.dOpen === false, '★ 默认是**收起**状态（没有 d-open 类）');
+  ok(m1.quick === false, '★ 价格/日期/渠道/持有/位置默认隐藏');
+  ok(m1.actions === false, '★ 底部「删除 / 关闭 / 编辑」默认隐藏');
+  ok(m1.pillsOn >= 1 && m1.pillsHidden === m1.pillsTotal - m1.pillsOn,
+    '★ 状态药丸只显示已选的 ' + m1.pillsOn + ' 个，其余 ' + m1.pillsHidden + ' 个隐藏（共 ' + m1.pillsTotal + '）');
+
+  await clickAt('.detail-sheet .dmore');
+  await sleep(450);
+  const m2 = JSON.parse(await ev(`(function(){
+    var sh=document.querySelector('.detail-sheet');
+    var vis=function(el){ return !!el && getComputedStyle(el).display !== 'none'; };
+    var pills=[].slice.call(sh.querySelectorAll('.dstat-btn'));
+    return JSON.stringify({
+      dOpen: sh.classList.contains('d-open'),
+      quick: vis(sh.querySelector('.dquick')),
+      actions: vis(sh.querySelector('.sheet-actions')),
+      pillsVisible: pills.filter(function(p){ return getComputedStyle(p).display !== 'none'; }).length,
+      moreText: (sh.querySelector('.dmore .dmore-t')||{}).textContent
+    });
+  })()`));
+  ok(m2.dOpen === true, '点一下 → 加上了 d-open');
+  ok(m2.quick === true, '★ 展开后：价格/日期/渠道/持有/位置 出现');
+  ok(m2.actions === true, '★ 展开后：底部「删除 / 关闭 / 编辑」出现');
+  ok(m2.pillsVisible === m2.pillsTotal || m2.pillsVisible === 4,
+    '★ 展开后：全部状态药丸都可见（' + m2.pillsVisible + ' 个）');
+  ok(m2.moreText === '收起', '按钮文案变成「收起」：' + m2.moreText);
+
+  await clickAt('.detail-sheet .dmore');
+  await sleep(400);
+  ok(await ev(`!document.querySelector('.detail-sheet').classList.contains('d-open')`), '再点一下 → 又收起');
+
+  await send('Emulation.setDeviceMetricsOverride', { width: 1200, height: 900, deviceScaleFactor: 1, mobile: false });
+  await sleep(400);
+  ok(await ev(`getComputedStyle(document.querySelector('.detail-sheet .dmore')||document.body).display === 'none'`),
+    '★ 桌面端这个按钮不显示（桌面详情一切照旧）');
+  if (await ev(`!!document.querySelector('.detail-sheet')`)) { await clickAt('[data-x="1"]'); await sleep(320); }
 
   /* 截图 */
   try {
