@@ -51,6 +51,9 @@ API = 'https://api.github.com'
 #    线上 data/ 会停留在最后一次推送的快照，当作「冻结兜底」（Cloudflare 宕机时手机仍能读到旧数据）。
 #    ⚠️ 因此下面 orphans 的计算必须排除 ignored 路径，否则 --delete-orphans 会把整座 data/ 删光。
 SKIP_DIRS = {'data', 'data/orig', 'images/_orig', '.workbuddy', '.workbuddy-ai',
+             # v202（2026-12-19）：第四世代取图素材（官方绘图缓存 art/、待配对图、对比拼版、截图等），
+             # 1300 个文件约 159MB，是工作缓存不是站点源码，不推 GitHub。
+             'tools/_gen4',
              'data/_bak_optimize_20260918',
              # v156：本机素材 / 预览截图（抓图落盘 + CDP 截图存档），几十 MB，
              # 跟线上跑的站点无关。之前没排掉，清单里 444 个文件有 414 个是它。

@@ -442,13 +442,35 @@ var _LOCALFS_FILE = 'lifedesk.json';
 var _fsaTimer = null;
 
 /* ---- IndexedDB 持久化目录句柄（跨刷新保留；失败则每次需重选，不阻断）---- */
+/* v199：open 必须能**失败退出**。
+   事故：IndexedDB 损坏 / 被别的标签页 versionchange 阻塞 / 磁盘异常时，
+   `indexedDB.open` 可能既不 onsuccess 也不 onerror（onblocked 也没人管），
+   Promise 永久挂起 ⇒ restoreFsaHandle 永不返回 ⇒ __boot 里的 afterBoot 不执行
+   ⇒ 页面只剩 index.html 的静态骨架（有 logo 和标题、没有导航和内容），而且不报错。
+   现在：3 秒超时 + onblocked 立即失败，任何情况都能退化成 local 模式继续渲染。 */
+var _fsaDB = null;
 function _fsaOpenDB(){
+  if (_fsaDB) return Promise.resolve(_fsaDB);
   return new Promise(function(res, rej){
     if (!('indexedDB' in window)){ rej(new Error('no idb')); return; }
-    var req = indexedDB.open('lifedesk-fsa', 1);
+    var settled = false;
+    var timer = setTimeout(function(){
+      if (settled) return; settled = true;
+      rej(new Error('idb-timeout'));
+    }, 3000);
+    function fail(err){ if (settled) return; settled = true; clearTimeout(timer); rej(err || new Error('idb-error')); }
+    var req;
+    try { req = indexedDB.open('lifedesk-fsa', 1); } catch(e){ fail(e); return; }
     req.onupgradeneeded = function(e){ var db=e.target.result; if(!db.objectStoreNames.contains('handles')) db.createObjectStore('handles'); };
-    req.onsuccess = function(e){ res(e.target.result); };
-    req.onerror = function(e){ rej(e.target.error); };
+    req.onsuccess = function(e){
+      var db = e.target.result;
+      if (settled){ try { db.close(); } catch(_){} return; }   /* 超时后才到：关掉，避免连接泄漏 */
+      settled = true; clearTimeout(timer);
+      _fsaDB = db;
+      res(db);
+    };
+    req.onerror = function(e){ fail(e.target.error); };
+    req.onblocked = function(){ fail(new Error('idb-blocked')); };
   });
 }
 async function _fsaSaveHandle(h){
@@ -467,14 +489,32 @@ async function pickFsaDir(){
   return handle;
 }
 
+/* v199b：给「等浏览器回答」的步骤加总超时。
+   file:// 页面（双击 index.html）的 origin 是 opaque，Chrome 对 FileSystemHandle 的
+   queryPermission / requestPermission 可能**既不 resolve 也不 reject**（实测会挂住）。
+   没有超时的话，整个启动就停在这里，页面只剩静态骨架。
+   正常情况这两个调用都是毫秒级，1.2 秒还没答案就当它不可用。 */
+function withTimeout(p, ms, fallback){
+  return new Promise(function(resolve){
+    var done = false;
+    var t = setTimeout(function(){ if (done) return; done = true; resolve(fallback); }, ms);
+    Promise.resolve(p).then(function(v){ if (done) return; done = true; clearTimeout(t); resolve(v); },
+                            function(){ if (done) return; done = true; clearTimeout(t); resolve(fallback); });
+  });
+}
+
 /* 启动时恢复目录句柄：有则请求权限，授权成功返回 handle，否则 null */
 async function restoreFsaHandle(){
-  var h = await _fsaLoadHandle();
+  var h = await withTimeout(_fsaLoadHandle(), 1200, null);
   if (!h) return null;
   try {
-    var p = await h.queryPermission({ mode:'readwrite' });
+    var p = await withTimeout(h.queryPermission({ mode:'readwrite' }), 1200, null);
     if (p === 'granted') return h;
-    if (p === 'prompt'){ p = await h.requestPermission({ mode:'readwrite' }); if (p === 'granted') return h; }
+    if (p === 'prompt'){
+      /* 页面加载时没有用户手势，requestPermission 多数浏览器会直接抛错 —— 兜住即可 */
+      p = await withTimeout(h.requestPermission({ mode:'readwrite' }), 1200, null);
+      if (p === 'granted') return h;
+    }
     return null;
   } catch(e){ return null; }
 }
@@ -495,6 +535,15 @@ async function localfsRead(cb){
 /* 写 lifedesk.json（覆盖） */
 async function localfsWrite(obj, cb){
   if (!_fsaHandle){ if (cb) cb(false); return; }
+  /* v201 防呆：分片模式下 lifedesk.json 是 v2 主索引，绝不能被扁平快照覆盖。
+     历史上「下载云端到本地」直接把扁平数据写到这里，把 schema/shards 冲掉，
+     应用下次启动就退化成单文件模式、读到 0 条。这里兜底改走分片写入。 */
+  if (_shardMode && !(obj && obj.schema === SCHEMA_V2)){
+    console.warn('[localfsWrite] 分片模式下收到扁平快照，已改走 storageSaveV2，避免覆盖 v2 主索引');
+    var okR = await storageSaveV2(obj || {});
+    if (cb) cb(okR);
+    return;
+  }
   try {
     var fh = await _fsaHandle.getFileHandle(_LOCALFS_FILE, { create:true });
     var w = await fh.createWritable();
@@ -959,10 +1008,153 @@ function bookAllSubCats(){
   return out;
 }
 
+/* ============================================================
+ * v196：保存前自动快照（防「全量快照覆盖」丢数据）
+ * ------------------------------------------------------------
+ * 为什么需要：storageSaveV2 每次保存都是「拿内存里的全量快照整份重写所有分片」。
+ *   一旦同时开着两个窗口 / 两台设备，后写的那个用它内存里的旧数据一覆盖，
+ *   刚录进去的记录就凭空消失了，而且磁盘上不留任何痕迹（2026-11-15 真丢过一条）。
+ * 做法：每次全量写盘**之前**，把磁盘上「此刻」的所有 JSON 拷一份到
+ *   data/_snapshots/<YYYYMMDD-HHMMSS>/<原相对路径>
+ *   触发条件（任一）：
+ *     ① 距上次快照 ≥ 30 分钟（本会话内计时）
+ *     ② 本次记录总数比上次写盘时掉了 > 10% —— 疑似误删/被覆盖，无条件先留一份
+ *   只备 JSON（图片不备份：封面文件本身不会被整份重写），一份约 4~6MB，按名字保留最近 24 份。
+ * 回滚：把 _snapshots/<时间戳>/ 里的文件按同样的相对路径拷回 data/ 即可；
+ *   控制台也可用 __snapshotNow() 立刻备份、__listSnapshots() 看清单。
+ * ============================================================ */
+var SNAP_DIR = '_snapshots';
+var SNAP_KEEP = 24;
+var SNAP_GAP_MS = 30 * 60 * 1000;
+var _snapAt = 0;        /* 本会话上次快照时间 */
+var _snapTotal = -1;    /* 上次写盘时的记录总数（用来发现「掉了」） */
+var _snapBusy = false;
+
+function snapTotalOf(snapshot){
+  var n = 0;
+  Object.keys(snapshot || {}).forEach(function(k){
+    var a = snapshot[k];
+    if (Object.prototype.toString.call(a) === '[object Array]') n += a.length;
+  });
+  return n;
+}
+function snapStamp(){
+  /* 必须精确到毫秒：秒级命名会在「回滚前自动留档」与目标快照同秒时互相覆盖（实测踩过） */
+  var d = new Date(), p = function(x){ return (x < 10 ? '0' : '') + x; };
+  return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-' +
+         p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + p(d.getMilliseconds());
+}
+/* 递归删目录（Chrome 支持 removeEntry(name,{recursive:true})） */
+async function fsRemoveDirAt(rel){
+  if (!_fsaHandle) return false;
+  try {
+    var parts = splitRelPath(rel);
+    if (!parts.length) return false;
+    var name = parts.pop();
+    var d = _fsaHandle;
+    for (var i = 0; i < parts.length; i++) d = await d.getDirectoryHandle(parts[i], {});
+    if (d && typeof d.removeEntry === 'function'){
+      try { await d.removeEntry(name, { recursive: true }); }
+      catch(e){ await d.removeEntry(name); }
+      return true;
+    }
+  } catch(e){}
+  return false;
+}
+/* 真正做一次快照；reason 只写进 _meta，方便事后判断这份是怎么来的 */
+async function snapshotDataNow(reason, total){
+  if (!_fsaHandle || _snapBusy) return null;
+  _snapBusy = true;
+  try {
+    var idx = await fsReadIndex();
+    var files = ['lifedesk.json'];
+    var cats = Object.keys(idx.shards || {});
+    for (var i = 0; i < cats.length; i++){
+      var sh = idx.shards[cats[i]] || {};
+      if (sh.dirShard) continue;                       /* ip / series 走下面 entityFiles */
+      files.push(sh.file || shardFileName(cats[i]));
+    }
+    var dirkinds = ['series', 'ip'];
+    for (var k = 0; k < dirkinds.length; k++){
+      try {
+        var lst = await entityExistingFiles(dirkinds[k]);
+        for (var j = 0; j < lst.length; j++) files.push(lst[j]);
+      } catch(e){}
+    }
+    var seen = {}, uniq = [];
+    for (var f = 0; f < files.length; f++){
+      var rel = String(files[f] || '');
+      if (!rel || seen[rel]) continue;
+      seen[rel] = 1; uniq.push(rel);
+    }
+    var stamp = snapStamp();
+    var dst = SNAP_DIR + '/' + stamp;
+    var okN = 0;
+    for (var r = 0; r < uniq.length; r++){
+      var obj = await fsReadJSONAt(uniq[r]);
+      if (!obj) continue;
+      if (await fsWriteJSONAt(dst + '/' + uniq[r], obj)) okN++;
+    }
+    await fsWriteJSONAt(dst + '/_meta.json', {
+      at: Date.now(),
+      atText: new Date().toLocaleString(),
+      reason: reason || '',
+      total: (total == null ? null : total),
+      files: okN
+    });
+    /* 只留最近 SNAP_KEEP 份（目录名是 YYYYMMDD-HHMMSS，可直接按名字排） */
+    var dir = await _fsaGetDir([SNAP_DIR], false);
+    if (dir && dir.entries){
+      var names = [];
+      var it = dir.entries();
+      var e = await it.next();
+      while (!e.done){
+        if (e.value && e.value[1] && e.value[1].kind === 'directory') names.push(e.value[0]);
+        e = await it.next();
+      }
+      names.sort();
+      while (names.length > SNAP_KEEP){
+        var old = names.shift();
+        await fsRemoveDirAt(SNAP_DIR + '/' + old);
+      }
+    }
+    _snapAt = Date.now();
+    console.log('[快照] ' + stamp + ' 已备份 ' + okN + ' 个文件（' + (reason || '自动') + '）');
+    return stamp;
+  } catch(e){
+    console.warn('[快照] 失败（不影响保存）', e);
+    return null;
+  } finally {
+    _snapBusy = false;
+  }
+}
+/* 每次全量写盘前调用：只在需要时动，返回很快 */
+async function maybeAutoSnapshot(snapshot){
+  if (!_fsaHandle) return;                 /* 没有目录句柄（local / gh 模式）就不备份 */
+  var total = snapTotalOf(snapshot);
+  /* 减少就留档 —— 只丢 1 条时降幅不到 10%，用比例判断抓不住（2026-11-15 就是这么丢的）。
+     但 60 秒内已经留过的不再重复，免得连续删几条时连环写 4MB。 */
+  var dropped = (_snapTotal >= 0 && total < _snapTotal);
+  if (dropped && _snapAt && (Date.now() - _snapAt < 60 * 1000)) dropped = false;
+  var due = (_snapAt === 0) || (Date.now() - _snapAt > SNAP_GAP_MS);
+  if (dropped || due){
+    var big = (_snapTotal >= 0 && total < _snapTotal * 0.9);
+    var why = dropped ? ('记录数减少 ' + _snapTotal + '→' + total) : '定时';
+    var st = await snapshotDataNow(why, total);
+    /* 只有大幅减少才打扰用户：这是可能出事的信号，其他静默 */
+    if (big && st){
+      try { toast('检测到记录数从 ' + _snapTotal + ' 降到 ' + total + '，已自动备份一份（_snapshots/' + st + '）'); } catch(e){}
+    }
+  }
+  _snapTotal = total;
+}
+
 /* ---------- 组装 / 拆分 ---------- */
 /* 把「扁平快照」{模块:[记录]} 拆成 主索引 + 各分片，并写盘。
    只写有变动的分片（对比旧内容），避免每次全量重写几十个文件。 */
 async function storageSaveV2(snapshot){
+  /* v196：写盘前先留一份磁盘现状（详见 SNAP_DIR 那段说明）；失败也不影响正常保存 */
+  try { await maybeAutoSnapshot(snapshot); } catch(e){}
   var idx = await fsReadIndex();
   /* v96d：系列改名 → 旗下所有 collection 条目的「系列」字段跟着改（旧名 → 新名）。
      此刻内存 store.series 已是新名，故旧名以「磁盘上的系列文件」为准（读 rows[0]['系列名称']）。
@@ -1420,6 +1612,10 @@ function cloudImgProbe(cb){
   try { base = cloudBase() || ''; } catch(e){}
   if (!base){ _cloudImgOk = false; cloudImgLine(); cb(false); return; }
   function done(v){ _cloudImgOk = v; try { cloudImgLine(); } catch(e){} cb(v); }
+  /* v199c：这条请求**必然 404**（故意用一个不存在的 key 去探接口），
+     浏览器一定会把它标成红色的 "Failed to load resource: 404"。
+     加一行说明，免得每次打开控制台都以为出故障了。 */
+  try { console.info('[life-desk] 下面 /api/img/…__probe__.webp 的 404 是图片接口探测（故意请求不存在的文件），不是错误；404 = 接口免认证、可直连 R2。'); } catch(e){}
   fetch(base + '/api/img/data/thumbs/__probe__.webp', { cache: 'no-store' })
     .then(function(r){ done(r.status !== 401 && r.status !== 403); })
     .catch(function(){ done(false); });
@@ -2803,15 +2999,19 @@ async function fsaDirHealth(){
   return out;
 }
 /* 选择/更换数据目录并连接：连接后若目录为空则把当前内存数据写入，避免切换丢数据 */
-var _pickingDir = false;   /* v75fix perf：防连点——重复调用会让目录选择框唤不出来 */
+var _pickingDir = false, _pickingAt = 0;   /* v75fix perf：防连点——重复调用会让目录选择框唤不出来 */
 async function pickFsaDirAndConnect(){
-  if (_pickingDir) return;
+  /* v199c：锁加时间戳。之前只用一个布尔量，一旦 showDirectoryPicker 挂住（file:// 下会），
+     锁永远是 true ⇒ 之后每次点「选择数据目录」都静默返回，表现就是「点了没反应」。 */
+  if (_pickingDir && (Date.now() - _pickingAt) < 30000) { toast('正在等待文件夹选择窗口…'); return; }
+  _pickingDir = true; _pickingAt = Date.now();
   if (!('showDirectoryPicker' in window)){
+    _pickingDir = false;
     toast('当前浏览器不支持选择本地目录，请用 Chrome / Edge / Opera 桌面版打开');
     return;
   }
-  _pickingDir = true;
   var h = null;
+  toast('正在打开文件夹选择窗口…', null, null, 2500);
   try {
     /* 直接在事件处理链里调用 showDirectoryPicker，减少 await 层级，避免用户手势丢失 */
     h = await window.showDirectoryPicker({ mode:'readwrite' });
@@ -2866,22 +3066,23 @@ function refreshFsaButtons(){
 
 /* 用已保存的目录句柄重新连接（需用户手势授权），失败再回退到重新挑目录 */
 async function reconnectFsaDir(){
-  var h = await _fsaLoadHandle();
+  /* v199c：这三步都可能挂住（file:// 下 queryPermission 尤其），全部加 1.2s 超时，
+     否则点按钮后既不出窗口也不报错 —— 表现就是「点了没反应」。 */
+  toast('正在恢复数据目录…', null, null, 2000);
+  var h = await withTimeout(_fsaLoadHandle(), 1200, null);
   if (!h){ toast('没有找到已保存的数据目录，请重新选择'); pickFsaDirAndConnect(); return; }
-  try {
-    var p = await h.queryPermission({ mode:'readwrite' });
-    if (p !== 'granted'){ p = await h.requestPermission({ mode:'readwrite' }); }
-    if (p === 'granted'){
-      _fsaHandle = h;
-      MODE = 'localfile';
-      await writeReadme();
-      setGhStatus('localfile');
-      refreshFsaButtons();
-      loadAll();
-      toast('已重新连接数据目录：' + h.name);
-      return;
-    }
-  } catch(e){ console.warn('重连数据目录失败', e); }
+  var p = await withTimeout(h.queryPermission({ mode:'readwrite' }), 1200, null);
+  if (p !== 'granted'){ p = await withTimeout(h.requestPermission({ mode:'readwrite' }), 1200, null); }
+  if (p === 'granted'){
+    _fsaHandle = h;
+    MODE = 'localfile';
+    await withTimeout(writeReadme(), 1500, null);
+    setGhStatus('localfile');
+    refreshFsaButtons();
+    loadAll();
+    toast('已重新连接数据目录：' + h.name);
+    return;
+  }
   toast('无法恢复权限，请重新选择数据目录');
   pickFsaDirAndConnect();
 }
@@ -2893,6 +3094,7 @@ async function promptPickFsaDir(){
   var savedName = '';
   try { var h = await _fsaLoadHandle(); if (h) savedName = h.name || ''; } catch(e){}
   setTimeout(function(){
+    if (_pickingAt) return;   /* v199c：用户已经手动点过「数据目录」就不再用引导 toast 覆盖反馈 */
     if (savedName){
       toast('检测到上次连接的数据目录「'+savedName+'」，点这里一键重连', '重新连接', reconnectFsaDir);
     } else {
@@ -4627,14 +4829,17 @@ function addDataTools(){
     $('ghHint').textContent = '从 GitHub 下载中…';
     ghGetAll(function(all, sha, err){
       if (all === null){ $('ghHint').textContent = '下载失败：' + (err || '检查 Token / 网络'); setGhStatus('failed'); return; }
-      localfsWrite(all || {}, function(ok){
+      function done(ok){
         if (!ok){ $('ghHint').textContent = '写入本地 data 文件夹失败'; setGhStatus('failed'); return; }
         _ghCache = all || {};
         setGhStatus('localfile');
         $('ghHint').textContent = '已把 GitHub 数据下载并覆盖到本地 data 文件夹 ✓';
         toast('已从云端下载到本地');
         loadAll();
-      });
+      }
+      /* v201：分片模式下不能用扁平数据覆盖主索引，改走 storageSaveV2 按分片落盘 */
+      if (_shardMode) storageSaveV2(all || {}).then(done);
+      else localfsWrite(all || {}, done);
     });
   };
   /* 本地文件模式下才显示「下载云端到本地」；gh 模式下本就在线，无需下载 */
@@ -4761,6 +4966,18 @@ function coverFit(row){
    collection→封面、series→系列封面、ip→IP图像（都是 t:'img'，排版器逻辑通用）。
    渲染与编辑统一从这张表查字段名；collection 的入口已撤（用户不要 item 拼贴），渲染兼容保留。 */
 var CL_FIELDS = { series:'系列封面', ip:'IP图像' };
+/* v198：系列卡 / IP 卡是正方形、**没有底部白条**，而藏品卡才有。
+   编辑页的取景提示原来一律写「（有白条）」，在系列/IP 上等于告诉用户一个不存在的东西
+   —— 上次的误判就是这么来的。这里按字段出文案。 */
+function cvHintText(fieldKey, centered){
+  var plain = (fieldKey === CL_FIELDS.series) || (fieldKey === CL_FIELDS.ip);
+  if (centered){
+    return plain ? '居中模式（完整显示）· 可拖动移动 · 滑杆/滚轮缩放 30–180% · 双击重置'
+                 : '居中模式（无白条）· 可拖动移动 · 滑杆/滚轮缩放 30–180% · 双击重置';
+  }
+  return plain ? '铺满模式（裁切铺满）· 拖动移动 · 滑杆/滚轮缩放 30–180% · 双击重置'
+               : '铺满模式（有白条）· 拖动移动 · 滑杆/滚轮缩放 30–180% · 双击重置';
+}
 function coverItemsOf(row, fk){
   var v = row && row[fk || '封面'];
   if (!Array.isArray(v)) return null;
@@ -6610,6 +6827,9 @@ var ui = {
        在库 / 想收 各自独立（数据上是两份记录，名字 / 编号 / 封面共用）。
        只对这一个系列生效，别的系列记录上没有 版本 字段、也不参与过滤。 */
     seriesVer:'冰箱贴',
+    /* v200：系列详情「排除已预订」—— 预订过的（状态含「已预订」）从展示墙剔掉，
+       只看「还没有但想买」的。只影响展示，不动收集进度；系列里没有已预订记录时自动复位。 */
+    exclReserved:'',
     /* v78：批量编辑——selMode 选择模式；sel 选中 id 集合（{id:true}） */
     selMode:false, sel:{} },
   av:{ cat:'', sub:'', q:'', classic:false, stars:false, numOrder:'asc', yearView:false },
@@ -11737,7 +11957,7 @@ document.addEventListener('click', function(ev){
       }, { yesLabel:'开始下载', yesColor:'#2f8f5b', title:'补封面 · 存入本地图库' });
     return;
   }
-  if (act==='go'){ ui.view=key; if(key==='collection'){ ui.collection.classic=false; ui.collection.cat=''; ui.collection.sub=''; ui.collection.seriesId=null; ui.collection.seriesStatus='全部'; ui.collection.seriesSort='no'; } if(key==='av'){ ui.av.classic=false; ui.av.cat=''; ui.av.sub=''; } if(key==='study'){ ui.study.classic=false; ui.study.ccat=''; } window.scrollTo(0,0); render(); return; }
+  if (act==='go'){ ui.view=key; if(key==='collection'){ ui.collection.classic=false; ui.collection.cat=''; ui.collection.sub=''; ui.collection.seriesId=null; ui.collection.seriesStatus='全部'; ui.collection.seriesSort='no'; ui.collection.exclReserved=''; } if(key==='av'){ ui.av.classic=false; ui.av.cat=''; ui.av.sub=''; } if(key==='study'){ ui.study.classic=false; ui.study.ccat=''; } window.scrollTo(0,0); render(); return; }
   if (act==='add'){
     /* v134：正在某个系列详情里时，顶栏的「+藏品」也把该系列的上下文带上
        （系列 / IP / 大类 / 小类 / 子系列 / 版本），跟系列里那个「＋」一致。
@@ -11965,6 +12185,7 @@ document.addEventListener('click', function(ev){
   if (act==='seriesopen'){
     ui.collection.seriesId=node.getAttribute('data-id');
     ui.collection.seriesStatus='全部'; ui.collection.seriesSort='no'; ui.collection.pkIndex=false;
+    ui.collection.exclReserved='';   /* v202：换系列时「排除已预订」归零 */
     /* v110：从「按类别」进入 → 默认只看当前大类/小类的物品（周边/冰箱贴 → 欢趣白昼系列只看冰箱贴）；
        从「按系列 / 按 IP」进入 → 不预置类型筛选，由系列内的下拉框自由选择。 */
     ui.collection.seriesCat = (ui.collection.mode==='cat') ? (ui.collection.cat||'') : '';
@@ -11972,8 +12193,13 @@ document.addEventListener('click', function(ev){
     ui.collection.seriesChild = '';   /* v111：换系列时子系列筛选归零 */
     render(); return;
   }
-  if (act==='seriesback'){ ui.collection.seriesId=null; ui.collection.seriesStatus='全部'; ui.collection.seriesSort='no'; ui.collection.pkIndex=false; ui.collection.seriesChild=''; render(); return; }
-  if (act==='seriesfilt'){ ui.collection.seriesStatus=node.getAttribute('data-v')||'全部'; render(); return; }
+  if (act==='seriesback'){ ui.collection.seriesId=null; ui.collection.seriesStatus='全部'; ui.collection.seriesSort='no'; ui.collection.pkIndex=false; ui.collection.seriesChild=''; ui.collection.exclReserved=''; render(); return; }
+  if (act==='seriesfilt'){
+    var _sv = node.getAttribute('data-v')||'全部';
+    ui.collection.seriesStatus = _sv;
+    if (_sv==='已预订') ui.collection.exclReserved = '';   /* v202：看已预订时不能同时「排除已预订」 */
+    render(); return;
+  }
   /* v163：点「弹」封面网格里的一张 → 只看这一弹（空串 = 全部）。
      点完滚到物品墙 —— 否则筛好了却还停在网格上，看不出变化。 */
   if (act==='childopen'){
@@ -12488,6 +12714,8 @@ document.addEventListener('click', function(ev){
             ui.collection.wallGroup='series'; ui.collection.wallGroupAuto=false;
           }
         }
+        /* v202：正看「已预订」视图时再开「排除已预订」会互斥成空 → 自动回到「全部」 */
+        if (k==='exclReserved' && v==='1' && ui.collection.seriesStatus==='已预订'){ ui.collection.seriesStatus='全部'; }
       }
     }
     render(); return;
@@ -13406,9 +13634,10 @@ function wireFormControls(host, saveDraft){
           setVp(o);                                  /* setVp→applyImgViewport 会连带切换 .cv-center */
           zbar.classList.toggle('fit-center', cb.checked);
           var hint=prev.querySelector('.imgvp-hint');
-          if (hint) hint.textContent = cb.checked
-            ? '居中模式（无白条）· 可拖动移动 · 滑杆/滚轮缩放 30–180% · 双击重置'
-            : '铺满模式（有白条）· 拖动移动 · 滑杆/滚轮缩放 30–180% · 双击重置';
+          if (hint){
+            var wrapEl = prev.closest('.imgwrap');
+            hint.textContent = cvHintText(wrapEl ? wrapEl.getAttribute('data-k') : '', cb.checked);
+          }
         };
       });
       zbar.querySelectorAll('[data-img-zoom]').forEach(function(btn){
@@ -14121,7 +14350,7 @@ function renderSeriesMode(){
     '<div class="hint">成套的东西按套记，还差哪几个一眼看到</div></div>'+modeSeg(true)+'</div>';
   if (s.status==='loading'){ h += emptyHTML('正在读线上数据…',''); return h+'</section>'; }
   if (s.status==='error'){ h += emptyHTML('没能读到系列','点上面的「重试」再拉一次。'); return h+'</section>'; }
-  h += '<div class="ipgrid" style="--cs:'+csGet()+'">'+s.rows.map(function(se){
+  h += '<div class="ipgrid ipgrid-series" style="--cs:'+csGet()+'">'+s.rows.map(function(se){
     var name=se['系列名称']||'未命名';
     var target=num(se['目标数量']);
     var items=seriesItems(name);
@@ -14134,7 +14363,7 @@ function renderSeriesMode(){
        v189：系列自己设了拼贴封面 → 整层铺图，不走单图取景 */
     var _clh = coverCollageHTML(se, '系列封面');
     var _scv = _clh ? '' : seriesCoverOf(se, name, items);
-    return '<div class="ipcard" data-act="seriesopen" data-id="'+esc(se._id)+'"'+
+    return '<div class="ipcard ipseries-card" data-act="seriesopen" data-id="'+esc(se._id)+'"'+
       ' data-sp-bindable="database" data-sp-database-id="6xC81f403Az4cQm0QIX2TK">'+
       '<div class="ph cv'+(_clh?' cv-collage':'')+'" style="'+(_clh?'background-color:#fff':_scv)+'">'+_clh+((_scv||_clh)?'':'<b>'+esc(String(name).slice(0,1))+'</b>')+'</div>'+
       '<div class="bd"><strong>'+esc(name)+'</strong>'+
@@ -14482,6 +14711,28 @@ function renderSeriesDetail(){
     /* 单按钮切换：开时 data-v 置空（再点即关），关时 data-v=1（再点即开） */
     return '<button type="button" class="'+(on?'on':'')+'" data-act="f" data-k="hidden" data-v="'+(on?'':'1')+'">隐藏款</button>';
   }
+  /* v200：排除已预订 —— 已预订的子项常同时带「想收」，会混进「想收」视图里。
+     开了它就把状态含「已预订」的从展示墙剔掉，剩下的才是「还没有、还没订、但想买」的。
+     与隐藏款同级别：只影响展示，不动收集进度；本系列没有已预订记录时按钮不显示并复位状态。 */
+  var reservedAll = itemsAll.filter(function(r){ return hasStatus(r,'已预订'); });
+  var _reservedN = reservedAll.length;
+  if (!_reservedN && ui.collection.exclReserved) ui.collection.exclReserved = '';
+  /* v202：当前视图是「已预订」但本版本（如切到贴纸版）/本系列没有已预订 → 复位回「全部」，
+     否则按钮不显示、视图会卡在空列表上出不来 */
+  if (sf==='已预订' && !_reservedN){ ui.collection.seriesStatus = '全部'; sf = '全部'; }
+  var _exclResv = ui.collection.exclReserved === '1';
+  function _noResv(arr){ return _exclResv ? arr.filter(function(r){ return !hasStatus(r,'已预订'); }) : arr; }
+  /* v202：查看已预订 —— 与 全部/在库/云游/想收 同级的互斥视图，只看状态含「已预订」的子项。
+     本版本没有已预订时不出现；点它时自动关掉「排除已预订」（否则会互斥成空）。 */
+  function reservedViewSeg(){
+    if (!_reservedN) return '';
+    return '<button type="button" data-act="seriesfilt" data-v="已预订" class="'+(sf==='已预订'?'on':'')+'" title="只看状态含「已预订」的子项">已预订<i class="fb">'+_reservedN+'</i></button>';
+  }
+  function reservedSeg(){
+    if (!_reservedN) return '';
+    var on = _exclResv;
+    return '<button type="button" class="'+(on?'on':'')+'" data-act="f" data-k="exclReserved" data-v="'+(on?'':'1')+'" title="把状态含「已预订」的子项从墙上排除，只看还没预订的">排除已预订<i class="fb">'+_reservedN+'</i></button>';
+  }
   /* v110：物品类型下拉 —— 只有系列里确实存在多种「小类」时才出现（单一类型不必多此一举） */
   var subSel = subs.length>1 ? ('<select id="seriesSubSel" class="ipfilter" title="只看某类物品">'+
       '<option value=""'+(fcs.seriesSub?'':' selected')+'>全部类型</option>'+
@@ -14507,8 +14758,9 @@ function renderSeriesDetail(){
     }).join('')+'</div>';
   }
   h += '<div class="segline" style="margin:0 0 14px">'+verSeg+'<div class="seg seriesfilt">'+
-    segBtn('全部', itemsAll.length)+segBtn('在库', inLib.length)+
-    segBtn('云游', wandering.length)+segBtn('想收', wishedAll.length)+hiddenSeg()+'</div>'+
+    segBtn('全部', _noResv(itemsAll).length)+segBtn('在库', _noResv(inLib).length)+
+    segBtn('云游', _noResv(wandering).length)+segBtn('想收', _noResv(wishedAll).length)+
+    reservedViewSeg()+hiddenSeg()+reservedSeg()+'</div>'+
     subSel+childSel+
     '<button class="btn link sm sback" type="button" data-act="seriesback">← 返回系列列表</button></div>';
   /* ============================================================
@@ -14547,7 +14799,8 @@ function renderSeriesDetail(){
     h += emptyHTML('这个系列还没有子项','点系列名旁的「+」添一件，或用「批量添加子项」把一整串名字一次贴进去。');
     return h+'</section>';
   }
-  var items = sf==='在库' ? inLib : sf==='云游' ? wandering : sf==='想收' ? wishedAll : itemsAll;
+  var items = sf==='在库' ? inLib : sf==='云游' ? wandering : sf==='想收' ? wishedAll : sf==='已预订' ? reservedAll : itemsAll;
+  items = _noResv(items);   /* v200：排除已预订（只影响展示） */
   /* v96p：系列内隐藏款筛选 —— 只影响展示的子项墙，不改变收集进度 */
   if (ui.collection.hidden==='1') items = items.filter(function(r){ return !!r['隐藏款']; });
   if (isPk){
@@ -14562,7 +14815,7 @@ function renderSeriesDetail(){
       return num(a['编号'])-num(b['编号']);
     });
   }
-  var showHdr = sf==='全部' ? '全部子项' : sf==='在库' ? '在库子项' : sf==='云游' ? '云游子项' : '想收子项';
+  var showHdr = sf==='全部' ? '全部子项' : sf==='在库' ? '在库子项' : sf==='云游' ? '云游子项' : sf==='已预订' ? '已预订子项' : '想收子项';
   /* v96k：原「一排 2 / 一排 3」固定列数已废弃 —— 改由「全部子项」旁的缩放滑杆（--cs）等比控制，
      所以这里不再传固定列数，卡片大小完全跟随滑杆。 */
   var pkCols = 0;
@@ -14581,6 +14834,7 @@ function renderSeriesDetail(){
     h += emptyHTML('「'+sf+'」下没有子项',
       sf==='在库' ? '把这些子项的状态改成「在库」就会显示在这里。'
                   : sf==='想收' ? '点云游视图里的「点击想要」就能把物品标记为想收。'
+                  : sf==='已预订' ? '在藏品详情里把状态勾上「已预订」就会显示在这里。'
                   : '把状态标记为「云游」就会显示在这里。');
     return h+'</section>';
   }
@@ -15635,7 +15889,7 @@ function fieldHTML(f, v){
       '<i class="cv-cross" aria-hidden="true"><b></b></i>'+
       /* v75fix：封面框右上角「✕」——一键清掉当前这张图（拼贴模式下由 CSS 收起） */
       ((!_clOn && v)?'<button type="button" class="imgdel" data-act="imgdel" data-k="'+esc(f.k)+'" title="清除这张图片">✕</button>':'')+
-      '<div class="imgvp-hint" '+((!_clOn && v)?'':'hidden')+'>'+(_cent?'居中模式（无白条）· 可拖动移动 · 滑杆/滚轮缩放 30–180% · 双击重置':'铺满模式（有白条）· 拖动移动 · 滑杆/滚轮缩放 30–180% · 双击重置')+'</div>'+
+      '<div class="imgvp-hint" '+((!_clOn && v)?'':'hidden')+'>'+cvHintText(f.k, _cent)+'</div>'+
       '</div>'+
       /* v188：拼贴工具条（CL_FIELDS 命中的字段才有；cl-on 时取代单图缩放栏） */
       (_clField ?
@@ -15655,7 +15909,9 @@ function fieldHTML(f, v){
         '</div>' : '')+
       '<div class="imgvp-bar'+(_cent?' fit-center':'')+'" '+((!_clOn && v)?'':'hidden')+'>'+
         /* v182/v184：居中模式 = **无白条模式**（图完整装进框、卡片下方不留白条）；两种模式都可缩放 + 可拖动 */
-        '<label class="imgvp-fit"><input type="checkbox" data-img-fit="'+f.k+'"'+(_cent?' checked':'')+'> <b>居中模式（无白条）</b><span>适合无背景物品：图完整装进框，展示卡下方不留白条（药丸浮在图上）。可缩放、可拖动。</span></label>'+
+        '<label class="imgvp-fit"><input type="checkbox" data-img-fit="'+f.k+'"'+(_cent?' checked':'')+'> <b>居中模式'+(_clField?'（完整显示）':'（无白条）')+'</b><span>'+(_clField
+          ? '适合整图展示：图完整装进框、不裁切，与本字段的卡片比例一致（1:1）。可缩放、可拖动。'
+          : '适合无背景物品：图完整装进框，展示卡下方不留白条（药丸浮在图上）。可缩放、可拖动。')+'</span></label>'+
         '<div class="imgvp-sliderwrap">'+
           '<button type="button" class="btn ghost xs" data-img-zoom="'+f.k+'" data-d="-0.15">−</button>'+
           '<input type="range" class="imgvp-slider" data-img-zoomslider="'+f.k+'" min="'+VP_ZMIN+'" max="'+VP_ZMAX+'" step="0.01" value="'+Math.max(VP_ZMIN,Math.min(VP_ZMAX,vp.s||1))+'" title="拖动无级缩放（'+Math.round(VP_ZMIN*100)+'%-'+Math.round(VP_ZMAX*100)+'%）">'+
@@ -17825,6 +18081,38 @@ window.addEventListener('unhandledrejection', function(ev){
 });
 
 function __boot(){
+ /* v199：启动看门狗。
+    事故复盘：IndexedDB 打不开/被阻塞时 restoreFsaHandle() 的 Promise 永久挂起，
+    afterBoot() 永不执行 ⇒ 页面只剩 index.html 的静态骨架（有 logo、有默认标题、没有导航和内容），
+    而且不抛错、没有红框，看起来就是"什么都没有"。
+    这里兜一道：2.6 秒内没进入 afterBoot，就按 local 模式（localStorage 缓存）先渲染出来。
+    （restoreFsaHandle 里每一步都有 1.2s 超时，正常最坏 2.4s；file:// 下拿不到权限时会走这里） */
+ var _booted = false, _bootFallback = false, _bootTimer = 0;
+  function afterBoot(){
+    if (_booted) return;                 /* v199：幂等 —— 看门狗与正常路径只会跑一次 */
+    _booted = true;
+    if (_bootTimer){ clearTimeout(_bootTimer); _bootTimer = 0; }
+    loadNotes(); /* v59：启动时读本地拾纪 */
+    bootBanner();
+    addDataTools();
+    /* 2026-09-24：先探一次「封面能不能从 Cloudflare R2 取」。
+       探通了再 renderSoon() 重绘一遍，把封面从 GitHub 相对路径切成 R2 地址。
+       探测是异步的，所以首屏可能先用相对路径画一遍 —— 两条路都能出图，不会白屏。 */
+    try { cloudImgProbe(function(ok){ if (ok){ try { renderSoon(); } catch(e){} } }); } catch(e){}
+    render();
+    loadAll();  /* db / gh / local / localfile 四种模式都经 fetchAll 分发，统一初始加载 */
+    initGhStatus();
+    refreshFsaButtons();
+  }
+
+ _bootTimer = setTimeout(function(){
+   if (_booted) return;
+   _bootFallback = true;
+   console.warn('[life-desk] 启动兜底：文件夹授权恢复超时，按本地缓存渲染');
+   try { MODE = 'local'; } catch(e){}
+   try { afterBoot(); } catch(e){ console.error('启动兜底失败', e); }
+   try { toast('没能恢复上次的文件夹授权（双击打开本地页面的限制）。点右下角「选择数据目录」重新指一次；想以后免这一步，用「启动日常集.bat」打开。', null, null, 12000); } catch(e){}
+ }, 2600);
  try {
   /* file:// 协议（用户直接双击 index.html）下，Chrome 允许在用户手势触发时调用
      showDirectoryPicker（已在「题目管理器完美版.html」中验证可行：同样用该 API + IndexedDB 持久化句柄）。
@@ -17833,7 +18121,7 @@ function __boot(){
   if (location.protocol === 'file:'){
     if (_FSA_SUPPORT){
       restoreFsaHandle().then(function(h){
-        if (h){ _fsaHandle = h; MODE = 'localfile'; afterBoot(); }
+        if (h){ _fsaHandle = h; MODE = 'localfile'; if (_bootFallback){ try { loadAll(); } catch(e){} } else afterBoot(); }
         else { MODE = 'local'; afterBoot(); promptPickFsaDir(); }
       }).catch(function(){ MODE = 'local'; afterBoot(); });
     } else {
@@ -17844,7 +18132,7 @@ function __boot(){
   }
   if (_FSA_SUPPORT){
     restoreFsaHandle().then(function(h){
-      if (h){ _fsaHandle = h; MODE = 'localfile'; afterBoot(); }
+      if (h){ _fsaHandle = h; MODE = 'localfile'; if (_bootFallback){ try { loadAll(); } catch(e){} } else afterBoot(); }
       else {
         MODE = (GH && GH.owner && GH.repo) ? 'gh' : 'local';
         if (ONLINE) MODE = 'db';
@@ -17857,19 +18145,6 @@ function __boot(){
   } else {
     if (ONLINE) MODE = 'db';
     afterBoot();
-  }
-  function afterBoot(){
-    loadNotes(); /* v59：启动时读本地拾纪 */
-    bootBanner();
-    addDataTools();
-    /* 2026-09-24：先探一次「封面能不能从 Cloudflare R2 取」。
-       探通了再 renderSoon() 重绘一遍，把封面从 GitHub 相对路径切成 R2 地址。
-       探测是异步的，所以首屏可能先用相对路径画一遍 —— 两条路都能出图，不会白屏。 */
-    try { cloudImgProbe(function(ok){ if (ok){ try { renderSoon(); } catch(e){} } }); } catch(e){}
-    render();
-    loadAll();  /* db / gh / local / localfile 四种模式都经 fetchAll 分发，统一初始加载 */
-    initGhStatus();
-    refreshFsaButtons();
   }
  } catch(e){
   console.error('启动异常', e);
@@ -17884,6 +18159,44 @@ window.__store = store;
 window.__ui = ui;
 window.__render = render;
 window.__openForm = openForm;                                   /* v188：无头验收用 */
+/* v196：快照的运维入口（控制台 / 无头验收用） */
+window.__snapshotNow = function(reason){ return snapshotDataNow(reason || '手动', snapTotalOf(snapshotAll())); };
+window.__setFsa = function(h){ _fsaHandle = h || null; };       /* 无头验收：注入假目录句柄 */
+window.__maybeSnap = function(sn){ return maybeAutoSnapshot(sn); };  /* 无头验收：直接测节流/减少触发 */
+window.__listSnapshots = async function(){
+  var dir = await _fsaGetDir([SNAP_DIR], false);
+  if (!dir) return [];
+  var out = [], it = dir.entries(), e = await it.next();
+  while (!e.done){
+    if (e.value && e.value[1] && e.value[1].kind === 'directory'){
+      var meta = await fsReadJSONAt(SNAP_DIR + '/' + e.value[0] + '/_meta.json');
+      out.push({ stamp: e.value[0], meta: meta });
+    }
+    e = await it.next();
+  }
+  out.sort(function(a, b){ return a.stamp < b.stamp ? 1 : -1; });
+  return out;
+};
+/* 回滚：把某个快照里的 JSON 按原相对路径写回 data/。回滚前先给当前状态留一份，避免回滚本身不可逆。 */
+window.__restoreSnapshot = async function(stamp){
+  if (!_fsaHandle) return '还没连接本地数据目录';
+  var dir = await _fsaGetDir([SNAP_DIR, String(stamp)], false);
+  if (!dir) return '找不到快照 ' + stamp;
+  await snapshotDataNow('回滚前自动留档', null);
+  var files = await walkDirFiles(dir, '', []);
+  var n = 0, skip = [];
+  for (var i = 0; i < files.length; i++){
+    var rel = files[i].rel;
+    if (rel === '_meta.json' || !/\.json$/i.test(rel)) continue;
+    try {
+      var txt = await (await files[i].handle.getFile()).text();
+      var fh = await fsGetFileHandleAt(rel, true);
+      if (!fh){ skip.push(rel); continue; }
+      var w = await fh.createWritable(); await w.write(txt); await w.close(); n++;
+    } catch(e){ skip.push(rel); }
+  }
+  return '已把 ' + n + ' 个文件回滚到 ' + stamp + (skip.length ? '（失败 ' + skip.length + ' 个）' : '') + '，请刷新页面';
+};
 window.__getEditing = function(){ return editing; };            /* v188：无头验收用 */
 
 /* ====================================================================

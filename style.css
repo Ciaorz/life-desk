@@ -4655,3 +4655,23 @@ input.search{margin-bottom:12px}
 .imgwrap .imgprev .cv-cross b{position:absolute;left:50%;top:50%;width:9px;height:9px;
   margin:-4.5px 0 0 -4.5px;border-radius:50%;box-sizing:border-box;
   background:rgba(255,255,255,.92);border:1.5px solid rgba(70,55,45,.7)}
+
+/* ============================================================
+   v198：系列 / IP 的编辑预览框改成 1:1（改编辑页，不改卡片）
+   ------------------------------------------------------------
+   v197 把系列卡改成 6:7，方向反了 —— 系列卡本来就是正方形（.ph 1:1），
+   跟藏品卡的画布比例本来就不同，卡片不动。
+
+   真正不一致的是**编辑页**：它复用了封装藏品卡的 .imgprev（3/4.2），
+   于是同一张系列封面在编辑页是竖长条、到卡片上变成正方形，
+   取景/构图判断自然全错。
+
+   这里反过来让编辑框跟随各自卡片的比例：
+     系列封面 → 系列卡 1:1     IP图像 → IP 卡 1:1
+     藏品「封面」→ 仍是 3/4.2（对应藏品卡画布，含底部 1/6 白条），不动。
+   ============================================================ */
+.imgwrap[data-k="系列封面"] .imgprev,
+.imgwrap[data-k="IP图像"] .imgprev{aspect-ratio:1/1}
+/* 系列/IP 卡没有底部白条 ⇒ 编辑页那条「白条起点」虚线也去掉，否则误导构图 */
+.imgwrap[data-k="系列封面"] .imgprev.cv::after,
+.imgwrap[data-k="IP图像"] .imgprev.cv::after{display:none}
